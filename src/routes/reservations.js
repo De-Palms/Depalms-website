@@ -14,7 +14,7 @@ function getReturnUrl(request, env) {
   const base = origin.startsWith('https://')
     ? origin
     : (env.APP_BASE_URL || 'https://depalmshotel.com').replace(/\/+$/, '');
-  return `${base}/payment-return.html`;
+  return `${base}/payment-return`;
 }
 
 export async function handleReservationsRoute(request, env, pathname) {

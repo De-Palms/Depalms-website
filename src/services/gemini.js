@@ -429,7 +429,7 @@ function buildReturnUrl(env, requestOrigin) {
     requestOrigin && requestOrigin.startsWith('https://')
       ? requestOrigin.replace(/\/+$/, '')
       : (env.APP_BASE_URL || 'https://depalmshotel.com').replace(/\/+$/, '');
-  return `${origin}/payment-return.html`;
+  return `${origin}/payment-return`;
 }
 
 async function executeToolCall(fnName, args, context) {

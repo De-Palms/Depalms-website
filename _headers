@@ -9,5 +9,8 @@
 /js/*
   Cache-Control: public, max-age=0, must-revalidate
 
+/payment-return
+  Cache-Control: no-store
+
 /payment-return.html
   Cache-Control: no-store
