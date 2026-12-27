@@ -118,26 +118,37 @@ export function normalizeHosilaRoomType(rt, nights = 1) {
 export function normalizeHosilaReservation(raw) {
   if (!raw) return null;
   const totalAmount = Number(raw.quoted_total || 0);
-  const amountPaid = Number(raw.deposit_paid || 0);
+  const depositPaid = Number(raw.deposit_paid || 0);
+  const creditApplied = Number(raw.credit_applied || 0);
   const balanceRemaining =
-    raw.balance_due != null ? Number(raw.balance_due) : Math.max(0, totalAmount - amountPaid);
+    raw.balance_due != null
+      ? Number(raw.balance_due)
+      : Math.max(0, totalAmount - depositPaid - creditApplied);
+  const amountPaid = Math.min(totalAmount, Math.max(depositPaid, depositPaid + creditApplied));
   const nights = Number(raw.nights || 1);
   const status = String(raw.status || 'pending_payment').toLowerCase();
+  const paymentRequired =
+    raw.payment_required !== undefined ? Boolean(raw.payment_required) : balanceRemaining > 0;
 
   let paymentStatus = 'pending';
-  if (totalAmount > 0 && amountPaid >= totalAmount) {
+  if ((totalAmount > 0 && balanceRemaining <= 0) || (status === 'confirmed' && !paymentRequired)) {
     paymentStatus = 'successful';
-  } else if (amountPaid > 0) {
+  } else if (amountPaid > 0 || creditApplied > 0) {
     paymentStatus = 'processing';
   } else if (status === 'cancelled') {
     paymentStatus = 'failed';
   }
 
+  const remCredit =
+    raw.remaining_credit_balance != null ? Number(raw.remaining_credit_balance) : null;
+
   return {
     id: raw.reservation_id || null,
     bookingReference: raw.reference_number || '',
+    returningGuest: Boolean(raw.returning_guest),
     status,
     paymentStatus,
+    paymentRequired,
     guestName: raw.guest_name || '',
     guestEmail: raw.guest_email || '',
     guestPhone: raw.guest_phone || '',
@@ -154,12 +165,18 @@ export function normalizeHosilaReservation(raw) {
     currency: raw.currency || 'NGN',
     totalAmount,
     formattedTotalAmount: formatNaira(totalAmount),
+    depositPaid,
+    formattedDepositPaid: formatNaira(depositPaid),
+    creditApplied,
+    formattedCreditApplied: formatNaira(creditApplied),
+    remainingCreditBalance: remCredit,
+    formattedRemainingCreditBalance: remCredit != null ? formatNaira(remCredit) : null,
     amountPaid,
     formattedAmountPaid: formatNaira(amountPaid),
     balanceRemaining,
     formattedBalanceRemaining: formatNaira(balanceRemaining),
     canModify: raw.can_modify !== undefined ? Boolean(raw.can_modify) : status !== 'cancelled' && status !== 'checked_in',
-    canSelfCancel: raw.can_self_cancel !== undefined ? Boolean(raw.can_self_cancel) : amountPaid === 0 && status !== 'cancelled',
+    canSelfCancel: raw.can_self_cancel !== undefined ? Boolean(raw.can_self_cancel) : depositPaid === 0 && status === 'pending_payment',
     hotelPhone: raw.hotel_phone || '+234 915 311 1592',
     rooms: Array.isArray(raw.rooms)
       ? raw.rooms.map((r) => ({
@@ -196,6 +213,36 @@ export function resolveHosilaRoomType(roomTypes, query) {
 
 export async function pingHosila(env) {
   return hosilaFetch(env, '/ping', { method: 'GET' });
+}
+
+export async function lookupHosilaGuest(env, { email, phone } = {}) {
+  const cleanEmail = sanitizeText(email || '', 160).toLowerCase();
+  const cleanPhone = sanitizeText(phone || '', 50);
+  if (!cleanEmail || !cleanPhone) {
+    const err = new Error('Both email address and phone number are required to look up a returning guest.');
+    err.httpStatus = 400;
+    throw err;
+  }
+
+  const data = await hosilaFetch(env, '/guests/lookup', {
+    method: 'POST',
+    body: { email: cleanEmail, phone: cleanPhone },
+  });
+
+  const creditBalance = data.credit_balance != null ? Number(data.credit_balance) : null;
+  return {
+    found: Boolean(data.found),
+    verifiedMatch: Boolean(data.verified_match),
+    returningGuest: Boolean(data.returning_guest),
+    guestName: data.guest_name || null,
+    firstName: data.first_name || null,
+    hasCreditBalance: Boolean(data.has_credit_balance),
+    creditBalance,
+    formattedCreditBalance: creditBalance != null ? formatNaira(creditBalance) : null,
+    currency: data.currency || 'NGN',
+    totalStays: Number(data.total_stays || 0),
+    canApplyCreditOnline: Boolean(data.can_apply_credit_online),
+  };
 }
 
 export async function getHosilaAvailability(env, checkIn, checkOut) {
@@ -396,6 +443,15 @@ export async function createHosilaReservation(env, input) {
     payload.rooms = resolvedRooms;
   }
 
+  const applyCreditVal = input.applyCredit ?? input.apply_credit;
+  if (typeof applyCreditVal === 'boolean') {
+    payload.apply_credit = applyCreditVal;
+  }
+  const creditAmountVal = input.creditAmount ?? input.credit_amount;
+  if (creditAmountVal != null && Number.isFinite(Number(creditAmountVal)) && Number(creditAmountVal) > 0) {
+    payload.credit_amount = Number(creditAmountVal);
+  }
+
   const raw = await hosilaFetch(env, '/reservations', {
     method: 'POST',
     body: payload,
@@ -413,7 +469,8 @@ export async function createHosilaReservation(env, input) {
     children: raw.children ?? children,
     special_requests: raw.special_requests ?? (specialRequests || ''),
     deposit_paid: raw.deposit_paid ?? 0,
-    balance_due: raw.balance_due ?? raw.quoted_total,
+    credit_applied: raw.credit_applied ?? 0,
+    balance_due: raw.balance_due ?? Math.max(0, Number(raw.quoted_total || 0) - Number(raw.credit_applied || 0)),
   });
 }
 

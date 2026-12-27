@@ -4,6 +4,7 @@ import {
   createHosilaReservation,
   initiateHosilaPayment,
   listHosilaGateways,
+  lookupHosilaGuest,
   lookupHosilaReservation,
   modifyHosilaReservation,
 } from '../services/hosila.js';
@@ -18,6 +19,21 @@ function getReturnUrl(request, env) {
 }
 
 export async function handleReservationsRoute(request, env, pathname) {
+  if (pathname === '/api/guests/lookup' && request.method === 'POST') {
+    const body = await readJsonBody(request);
+    if (!body) return errorJson('Invalid JSON payload.', 400);
+
+    try {
+      const guest = await lookupHosilaGuest(env, {
+        email: body.email,
+        phone: body.phone,
+      });
+      return json({ guest });
+    } catch (err) {
+      return errorJson(err.message, err.httpStatus || 400, 'GUEST_LOOKUP_ERROR');
+    }
+  }
+
   if (pathname === '/api/reservations/quote' && request.method === 'POST') {
     const body = await readJsonBody(request);
     if (!body) return errorJson('Invalid JSON payload.', 400);
@@ -37,7 +53,7 @@ export async function handleReservationsRoute(request, env, pathname) {
     try {
       const reservation = await createHosilaReservation(env, body);
       let paymentLink = null;
-      if (body.createPaymentLink) {
+      if (body.createPaymentLink && reservation.paymentRequired !== false) {
         let provider = body.provider || null;
         if (!provider) {
           const gw = await listHosilaGateways(env);

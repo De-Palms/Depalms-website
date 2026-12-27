@@ -14,6 +14,9 @@ function getRateLimitConfig(pathname, method) {
   if (pathname === '/api/chat/message' || pathname === '/api/chat') {
     return { bucket: 'chat', limit: 25, windowMs: 60_000 };
   }
+  if (pathname === '/api/guests/lookup') {
+    return { bucket: 'guest_lookup', limit: 20, windowMs: 60_000 };
+  }
   if (pathname === '/api/reservations/quote' || pathname === '/api/rooms/availability') {
     return { bucket: 'quote', limit: 30, windowMs: 60_000 };
   }

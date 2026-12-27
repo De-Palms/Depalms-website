@@ -304,11 +304,15 @@
 
     const checkoutUrl = paymentLink?.checkoutUrl || res.latestPayment?.checkoutUrl || '';
     const providerLabel = String(paymentLink?.providerLabel || res.latestPayment?.providerLabel || 'ONLINE').toUpperCase();
-    const hasPartialPaid = Number(res.amountPaid || 0) > 0 && Number(res.balanceRemaining || 0) > 0;
+    const creditApplied = Number(res.creditApplied || 0);
+    const balanceRemaining = Number(res.balanceRemaining || 0);
+    const hasPartialPaid = (Number(res.amountPaid || 0) > 0 || creditApplied > 0) && balanceRemaining > 0;
+    const paymentRequired = res.paymentRequired !== undefined ? Boolean(res.paymentRequired) : balanceRemaining > 0;
     const canPay =
       Boolean(checkoutUrl) &&
+      paymentRequired &&
       res.status !== 'cancelled' &&
-      (res.status === 'pending_payment' || Number(res.balanceRemaining || 0) > 0);
+      !(res.status === 'confirmed' && balanceRemaining <= 0);
 
     const payLabel = hasPartialPaid
       ? `PAY REMAINING BALANCE (${esc(res.formattedBalanceRemaining)}) →`
@@ -318,17 +322,32 @@
       ? `<a class="dp-pay-btn" href="${esc(checkoutUrl)}" target="_blank" rel="noopener noreferrer">${payLabel}</a>`
       : '';
 
-    const balanceRows = hasPartialPaid
+    const creditRow = creditApplied > 0
       ? `
           <div>
+            <span class="dp-struct-field-label">HOTEL CREDIT APPLIED</span>
+            <span class="dp-struct-field-val" style="color:#174c3b;">-${esc(res.formattedCreditApplied)}</span>
+          </div>`
+      : '';
+
+    const balanceRows = hasPartialPaid
+      ? `
+          ${creditRow || `<div>
             <span class="dp-struct-field-label">AMOUNT PAID</span>
             <span class="dp-struct-field-val">${esc(res.formattedAmountPaid)}</span>
-          </div>
+          </div>`}
           <div>
             <span class="dp-struct-field-label">BALANCE DUE</span>
             <span class="dp-struct-field-val" style="color:#92400e;">${esc(res.formattedBalanceRemaining)}</span>
           </div>`
-      : '';
+      : creditRow;
+
+    const statusNote =
+      creditApplied > 0 && balanceRemaining <= 0 && res.status === 'confirmed'
+        ? '<div class="dp-struct-note">Confirmed using your De Palms Hotel credit balance — no additional payment needed.</div>'
+        : res.status === 'pending_payment'
+          ? '<div class="dp-struct-note">Room availability is confirmed live with De Palms Front Desk once payment completes.</div>'
+          : '';
 
     return `
       <div class="dp-struct-card" data-res-card="${esc(res.bookingReference)}">
@@ -364,7 +383,7 @@
           ${payAction}
           <button type="button" class="dp-status-btn" data-refresh-status="${esc(res.bookingReference)}">CHECK PAYMENT STATUS ↻</button>
         </div>
-        ${res.status === 'pending_payment' ? '<div class="dp-struct-note">Room availability is confirmed live with De Palms Front Desk once payment completes.</div>' : ''}
+        ${statusNote}
       </div>
     `;
   }

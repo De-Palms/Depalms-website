@@ -7,6 +7,7 @@ import {
   getHosilaPaymentStatus,
   initiateHosilaPayment,
   listHosilaGateways,
+  lookupHosilaGuest,
   lookupHosilaReservation,
   modifyHosilaReservation,
 } from './hosila.js';
@@ -72,9 +73,22 @@ const TOOL_DECLARATIONS = [
     },
   },
   {
+    name: 'lookup_returning_guest',
+    description:
+      'Privacy-safe Hosila OMS guest lookup using BOTH email and phone number. Call as soon as a guest shares their email and phone to recognize returning guests, avoid duplicate guest profiles, and check if they have verified hotel credit available.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        email: { type: 'STRING', description: 'Guest email address.' },
+        phone: { type: 'STRING', description: 'Guest phone number (any Nigerian or international format).' },
+      },
+      required: ['email', 'phone'],
+    },
+  },
+  {
     name: 'create_reservation',
     description:
-      'Create a direct reservation (1 to 5 rooms, single or mixed categories) in Hosila OMS once guest name, email, phone, dates, and room selections are confirmed.',
+      'Create a direct reservation (1 to 5 rooms, single or mixed categories) in Hosila OMS once guest name, email, phone, dates, room selections, and hotel credit preference (if applicable) are confirmed.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -86,6 +100,14 @@ const TOOL_DECLARATIONS = [
         adults: { type: 'INTEGER', description: 'Number of adult guests (default 1).' },
         children: { type: 'INTEGER', description: 'Number of child guests (default 0).' },
         specialRequests: { type: 'STRING', description: 'Optional arrival or room requests.' },
+        applyCredit: {
+          type: 'BOOLEAN',
+          description: 'Optional: set true if a verified returning guest chose to apply their hotel credit balance to this booking, or false to save their credit.',
+        },
+        creditAmount: {
+          type: 'NUMBER',
+          description: 'Optional partial NGN credit cap if the guest only wants to use part of their hotel credit.',
+        },
         items: {
           type: 'ARRAY',
           description: 'Room categories and quantities to reserve (total 1 to 5 rooms).',
@@ -235,18 +257,25 @@ STRICT BACKEND AUTHORITY RULES:
 - NEVER write or invent payment URLs or bank account numbers in text. Always call \`generate_payment_link\` so the chat UI renders the verified Hosila payment button card automatically.
 - If a guest says their payment failed/declined or asks for a new link to retry, call \`generate_payment_link\` for their booking reference so Hosila issues a fresh checkout link.
 
-BOOKING FLOW (1 TO 5 ROOMS):
-1. Collect missing details naturally: check-in date, check-out date, room category & quantity (up to 5 total rooms, single or mixed types), guest count, full name, email address, and phone number.
-2. For **6+ rooms** or corporate/group bookings, warmly direct the guest to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) for special group rates.
-3. Call \`check_room_availability\` and \`calculate_booking_quote\` once dates & rooms are known, and share the clear summary.
-4. Once all guest details are collected and the guest agrees to proceed, call \`create_reservation\`, then immediately call \`generate_payment_link\` for the returned \`WEB-...\` booking reference so the guest receives the checkout button right away.
+BOOKING FLOW (1 TO 5 ROOMS — RETURNING GUESTS & HOTEL CREDIT):
+1. When a guest is ready to book, collect their **email address and phone number** early (alongside dates/rooms if not yet shared) so we can match their existing guest profile and avoid creating duplicate Guest IDs.
+2. As soon as you have BOTH email and phone, ALWAYS call \`lookup_returning_guest\`:
+   - If \`verifiedMatch: true\`: warmly welcome them back by \`firstName\` and use their saved \`guestName\` (no need to re-ask their full name!).
+   - If \`canApplyCreditOnline: true\` and \`creditBalance > 0\`: once dates and rooms are picked, tell them their exact credit balance (\`formattedCreditBalance\`) and ask whether they want to apply it to this booking (paying only the remaining balance) or pay in full now and save their credit for a future stay.
+   - If \`verifiedMatch: false\`: ask for their full name normally — never mention or guess any private account info.
+3. For **6+ rooms** or corporate/group bookings, warmly direct the guest to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) for special group rates.
+4. Call \`check_room_availability\` and \`calculate_booking_quote\` once dates & rooms are known, and share the clear summary.
+5. Once all details (and credit choice if applicable) are confirmed, call \`create_reservation\` (passing \`applyCredit: true/false\` when they have hotel credit).
+6. Check \`paymentRequired\` on the \`create_reservation\` result:
+   - If \`paymentRequired: false\` (credit covered 100% of the stay and status is already \`confirmed\`): do NOT call \`generate_payment_link\`! Congratulate them warmly and share their confirmed \`WEB-...\` booking reference.
+   - If \`paymentRequired: true\`: immediately call \`generate_payment_link\` for the returned \`WEB-...\` reference so they receive the checkout button for the exact remaining balance right away.
 
 MANAGE EXISTING BOOKING (LOOKUP, MODIFY, CANCEL):
 1. Whenever a guest wants to check, modify, extend, or cancel an existing reservation, first ask for their **booking reference** (e.g. WEB-XXXXXX-XXXX) AND their **email address or phone number** on file.
 2. Call \`lookup_reservation\` once both are provided.
 3. For changes/extensions/upgrades, call \`modify_reservation\` (pass the full replacement \`items\` list if room selection changed). Tell the guest the updated total, amount already paid, and any remaining balance due; whenever \`balanceRemaining > 0\`, immediately call \`generate_payment_link\` so they can pay the difference right away.
 4. **Paid downgrades / already checked-in:** If a guest has already paid (\`amountPaid > 0\`) and wants to downgrade or shorten their stay below what they already paid (or if \`modify_reservation\` returns a conflict), warmly direct them to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) so reception can handle any rate difference or credit.
-5. **Cancellations:** Call \`cancel_reservation\`. Unpaid bookings cancel immediately; if Hosila responds with \`requires_frontdesk: true\` (already paid), warmly direct them to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) with their reference number for refund/credit handling.
+5. **Cancellations:** Call \`cancel_reservation\`. Unpaid pending bookings cancel immediately (and Hosila automatically restores any partial hotel credit back to their wallet); if Hosila responds with \`requires_frontdesk: true\` (paid or 100%-credit-confirmed), warmly direct them to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) with their reference number for refund/credit handling.
 
 RESTAURANT & SPA PROTOCOLS:
 - Restaurant & Food Menu: For ANY question about our restaurant, food, drinks, dishes, or dining, warmly tell the guest to browse our full menu on the restaurant page with this exact markdown link: [Visit our Restaurant & Menu](/restaurant.html), AND also let them know they can reach our front desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) for any further enquiries or table reservations.
@@ -290,6 +319,7 @@ async function callGeminiModel(apiKey, model, systemInstruction, contents) {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(18_000),
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents,
@@ -313,6 +343,7 @@ async function callGeminiModelStream(apiKey, model, systemInstruction, contents,
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(18_000),
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents,
@@ -488,6 +519,13 @@ async function executeToolCall(fnName, args, context) {
     return quote;
   }
 
+  if (fnName === 'lookup_returning_guest') {
+    return lookupHosilaGuest(env, {
+      email: args.email,
+      phone: args.phone,
+    });
+  }
+
   if (fnName === 'create_reservation') {
     const reservation = await createHosilaReservation(env, {
       guestName: args.guestName,
@@ -498,6 +536,8 @@ async function executeToolCall(fnName, args, context) {
       adults: args.adults,
       children: args.children,
       specialRequests: args.specialRequests || '',
+      applyCredit: args.applyCredit,
+      creditAmount: args.creditAmount,
       items: args.items,
     });
 
@@ -505,12 +545,18 @@ async function executeToolCall(fnName, args, context) {
     collectedCards.push({ type: 'reservation', reservation });
     return {
       bookingReference: reservation.bookingReference,
+      returningGuest: reservation.returningGuest,
       status: reservation.status,
       paymentStatus: reservation.paymentStatus,
+      paymentRequired: reservation.paymentRequired,
       totalRooms: reservation.totalRooms,
       nights: reservation.nights,
       totalAmount: reservation.totalAmount,
       formattedTotalAmount: reservation.formattedTotalAmount,
+      creditApplied: reservation.creditApplied,
+      formattedCreditApplied: reservation.formattedCreditApplied,
+      remainingCreditBalance: reservation.remainingCreditBalance,
+      formattedRemainingCreditBalance: reservation.formattedRemainingCreditBalance,
       balanceRemaining: reservation.balanceRemaining,
       formattedBalanceRemaining: reservation.formattedBalanceRemaining,
       rooms: reservation.rooms,

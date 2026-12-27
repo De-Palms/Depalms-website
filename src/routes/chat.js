@@ -26,59 +26,59 @@ export async function handleChatRoute(request, env, pathname) {
     (request.headers.get('accept') || '').toLowerCase().includes('text/event-stream');
 
   if (wantsStream) {
-    const { readable, writable } = new TransformStream();
-    const writer = writable.getWriter();
     const encoder = new TextEncoder();
-    const sendSse = async (event, dataObj) => {
-      await writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(dataObj)}\n\n`));
-    };
+    const readable = new ReadableStream({
+      async start(controller) {
+        const sendSse = (event, dataObj) => {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(dataObj)}\n\n`));
+        };
 
-    (async () => {
-      try {
-        const result = await runConciergeTurn({
-          env,
-          historyMessages,
-          userText,
-          activeReservation,
-          lastPayRef,
-          requestOrigin,
-          cachedRooms,
-          onTextDelta: async (deltaText) => {
-            await sendSse('delta', { text: deltaText });
-          },
-        });
+        try {
+          const result = await runConciergeTurn({
+            env,
+            historyMessages,
+            userText,
+            activeReservation,
+            lastPayRef,
+            requestOrigin,
+            cachedRooms,
+            onTextDelta: (deltaText) => {
+              sendSse('delta', { text: deltaText });
+            },
+          });
 
-        await sendSse('done', {
-          reply: result.reply,
-          cards: result.cards,
-          reservation: result.reservation,
-          lastPayRef: result.lastPayRef,
-          modelUsed: result.modelUsed,
-          aiUnavailable: false,
-        });
-      } catch (err) {
-        console.warn('[Chat AI Fallback Activated]', err.code || err.message);
-        const fallbackReply = activeReservation
-          ? `Our AI concierge is temporarily unavailable, but your reservation (${activeReservation.bookingReference}) is saved in our system. Use the guided controls below to review your booking, pay, or check status.`
-          : 'Our AI concierge is temporarily unavailable due to high demand. Use the guided booking controls below to check live availability and complete your reservation directly.';
+          sendSse('done', {
+            reply: result.reply,
+            cards: result.cards,
+            reservation: result.reservation,
+            lastPayRef: result.lastPayRef,
+            modelUsed: result.modelUsed,
+            aiUnavailable: false,
+          });
+        } catch (err) {
+          console.warn('[Chat AI Fallback Activated]', err.code || err.message);
+          const fallbackReply = activeReservation
+            ? `Our AI concierge is temporarily unavailable, but your reservation (${activeReservation.bookingReference}) is saved in our system. Use the guided controls below to review your booking, pay, or check status.`
+            : 'Our AI concierge is temporarily unavailable due to high demand. Use the guided booking controls below to check live availability and complete your reservation directly.';
 
-        const fallbackCards = activeReservation
-          ? [{ type: 'reservation', reservation: activeReservation }]
-          : [];
+          const fallbackCards = activeReservation
+            ? [{ type: 'reservation', reservation: activeReservation }]
+            : [];
 
-        await sendSse('done', {
-          reply: fallbackReply,
-          aiUnavailable: true,
-          aiErrorCode: err.code || 'AI_UNAVAILABLE',
-          cards: fallbackCards,
-          reservation: activeReservation,
-          lastPayRef,
-          rooms: cachedRooms.filter((r) => r.slug !== 'mini-deluxe'),
-        });
-      } finally {
-        await writer.close().catch(() => {});
-      }
-    })();
+          sendSse('done', {
+            reply: fallbackReply,
+            aiUnavailable: true,
+            aiErrorCode: err.code || 'AI_UNAVAILABLE',
+            cards: fallbackCards,
+            reservation: activeReservation,
+            lastPayRef,
+            rooms: cachedRooms.filter((r) => r.slug !== 'mini-deluxe'),
+          });
+        } finally {
+          controller.close();
+        }
+      },
+    });
 
     return new Response(readable, {
       status: 200,
