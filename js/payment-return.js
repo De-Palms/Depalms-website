@@ -267,7 +267,8 @@
   async function loadStatus(isManual) {
     if (isManual) stopPolling();
     try {
-      const res = await fetch(`/api/payments/${encodeURIComponent(payRef)}/status`, {
+      const res = await fetch(`/api/payments/${encodeURIComponent(payRef)}/status?_t=${Date.now()}`, {
+        cache: 'no-store',
         headers: { Accept: 'application/json' },
       });
       const data = await res.json();

@@ -344,15 +344,26 @@
           </div>`
       : creditRow;
 
+    const cardPayRef = paymentLink?.merchantTxnRef || res.latestPayment?.merchantTxnRef || (activeReservation?.bookingReference === res.bookingReference ? lastPayRef : '') || '';
+    const receiptRow = res.receiptNumber
+      ? `
+          <div>
+            <span class="dp-struct-field-label">RECEIPT</span>
+            <span class="dp-struct-field-val">${esc(res.receiptNumber)}</span>
+          </div>`
+      : '';
+
     const statusNote =
-      creditApplied > 0 && balanceRemaining <= 0 && res.status === 'confirmed'
-        ? '<div class="dp-struct-note">Confirmed using your De Palms Hotel credit balance — no additional payment needed.</div>'
-        : res.status === 'pending_payment'
-          ? '<div class="dp-struct-note">Room availability is confirmed live with De Palms Front Desk once payment completes.</div>'
-          : '';
+      res.lastCheckedNote
+        ? `<div class="dp-struct-note">${esc(res.lastCheckedNote)}</div>`
+        : creditApplied > 0 && balanceRemaining <= 0 && res.status === 'confirmed'
+          ? '<div class="dp-struct-note">Confirmed using your De Palms Hotel credit balance — no additional payment needed.</div>'
+          : res.status === 'pending_payment'
+            ? '<div class="dp-struct-note">Room availability is confirmed live with De Palms Front Desk once payment completes.</div>'
+            : '';
 
     return `
-      <div class="dp-struct-card" data-res-card="${esc(res.bookingReference)}">
+      <div class="dp-struct-card" data-res-card="${esc(res.bookingReference)}" data-pay-ref="${esc(cardPayRef)}" data-checkout-url="${esc(checkoutUrl)}" data-provider-label="${esc(providerLabel)}">
         <div class="dp-struct-head">
           <span class="dp-struct-title">REF: ${esc(res.bookingReference)}</span>
           <span class="${badgeCls}">${esc(status)}</span>
@@ -375,6 +386,7 @@
             <span class="dp-struct-field-val">${esc(res.checkOutDate)}</span>
           </div>
           ${balanceRows}
+          ${receiptRow}
         </div>
         ${roomLines ? `<div class="dp-struct-lines">${roomLines}</div>` : ''}
         <div class="dp-struct-total">
@@ -383,7 +395,7 @@
         </div>
         <div class="dp-struct-actions">
           ${payAction}
-          <button type="button" class="dp-status-btn" data-refresh-status="${esc(res.bookingReference)}">CHECK PAYMENT STATUS ↻</button>
+          <button type="button" class="dp-status-btn" data-refresh-status="${esc(res.bookingReference)}" data-pay-ref="${esc(cardPayRef)}">CHECK PAYMENT STATUS ↻</button>
         </div>
         ${statusNote}
       </div>
@@ -912,50 +924,135 @@
   async function refreshReservationStatus(bookingRef, btnEl) {
     if (!bookingRef) return;
     const orig = btnEl.textContent;
+    const cardEl = btnEl.closest('[data-res-card]');
+    const cardPayRef =
+      btnEl.getAttribute('data-pay-ref') ||
+      cardEl?.getAttribute('data-pay-ref') ||
+      lastPayRef ||
+      '';
+    const existingCheckoutUrl = cardEl?.getAttribute('data-checkout-url') || '';
+    const existingProviderLabel = cardEl?.getAttribute('data-provider-label') || 'ONLINE';
+
     btnEl.disabled = true;
-    btnEl.textContent = 'CHECKING...';
+    btnEl.textContent = 'VERIFYING WITH HOSILA...';
+
     try {
+      let paymentCheck = null;
       let updatedRes = null;
-      const contact = activeReservation?.guestEmail || activeReservation?.guestPhone || '';
+
+      // 1. Always verify via Hosila's payment status endpoint FIRST when pay_ref is known
+      //    so Hosila triggers live gateway verification (GlobalPay / Paystack / OPay).
+      if (cardPayRef) {
+        const payRes = await fetch(
+          `${PAYMENTS_ENDPOINT}/${encodeURIComponent(cardPayRef)}/status?_t=${Date.now()}`,
+          { cache: 'no-store', headers: { Accept: 'application/json' } }
+        );
+        const payData = await payRes.json().catch(() => ({}));
+        if (payRes.ok) {
+          paymentCheck = payData;
+        }
+      }
+
+      // 2. Fetch full reservation snapshot from Hosila if we have guest contact on file
+      const contact =
+        activeReservation?.guestEmail ||
+        activeReservation?.guestPhone ||
+        guestProfile?.email ||
+        guestProfile?.phone ||
+        '';
       if (contact) {
         const qs = contact.includes('@')
           ? `email=${encodeURIComponent(contact)}`
           : `phone=${encodeURIComponent(contact)}`;
-        const res = await fetch(`${RESERVATIONS_ENDPOINT}/${encodeURIComponent(bookingRef)}?${qs}`, {
-          headers: { Accept: 'application/json' },
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Could not retrieve status.');
-        updatedRes = data.reservation;
-      } else if (lastPayRef) {
-        const res = await fetch(`${PAYMENTS_ENDPOINT}/${encodeURIComponent(lastPayRef)}/status`, {
-          headers: { Accept: 'application/json' },
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Could not retrieve payment status.');
+        const res = await fetch(
+          `${RESERVATIONS_ENDPOINT}/${encodeURIComponent(bookingRef)}?${qs}&_t=${Date.now()}`,
+          { cache: 'no-store', headers: { Accept: 'application/json' } }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.reservation) {
+          updatedRes = data.reservation;
+        } else if (!paymentCheck) {
+          throw new Error(data.error || 'Could not retrieve status.');
+        }
+      }
+
+      if (!updatedRes && paymentCheck) {
         updatedRes = {
           ...(activeReservation || {}),
-          bookingReference: data.reservation?.bookingReference || bookingRef,
-          status: data.reservation?.status || activeReservation?.status || 'pending_payment',
-          paymentStatus: data.status || 'pending',
-          totalAmount: data.reservation?.totalAmount ?? activeReservation?.totalAmount ?? 0,
-          formattedTotalAmount: data.reservation?.formattedTotalAmount || activeReservation?.formattedTotalAmount || '₦0',
-          amountPaid: data.reservation?.amountPaid ?? activeReservation?.amountPaid ?? 0,
-          formattedAmountPaid: data.reservation?.formattedAmountPaid || activeReservation?.formattedAmountPaid || '₦0',
-          balanceRemaining: data.reservation?.balanceRemaining ?? activeReservation?.balanceRemaining ?? 0,
-          formattedBalanceRemaining: data.reservation?.formattedBalanceRemaining || activeReservation?.formattedBalanceRemaining || '₦0',
+          bookingReference: paymentCheck.reservation?.bookingReference || bookingRef,
+          status: paymentCheck.reservation?.status || activeReservation?.status || 'pending_payment',
+          paymentStatus: paymentCheck.status || 'pending',
+          totalAmount: paymentCheck.reservation?.totalAmount ?? activeReservation?.totalAmount ?? 0,
+          formattedTotalAmount:
+            paymentCheck.reservation?.formattedTotalAmount ||
+            activeReservation?.formattedTotalAmount ||
+            '₦0',
+          amountPaid: paymentCheck.reservation?.amountPaid ?? activeReservation?.amountPaid ?? 0,
+          formattedAmountPaid:
+            paymentCheck.reservation?.formattedAmountPaid ||
+            activeReservation?.formattedAmountPaid ||
+            '₦0',
+          balanceRemaining:
+            paymentCheck.reservation?.balanceRemaining ?? activeReservation?.balanceRemaining ?? 0,
+          formattedBalanceRemaining:
+            paymentCheck.reservation?.formattedBalanceRemaining ||
+            activeReservation?.formattedBalanceRemaining ||
+            '₦0',
         };
-      } else {
+      }
+
+      if (!updatedRes) {
         throw new Error('Ask me in chat with your email or phone to refresh your booking status.');
       }
 
-      if (updatedRes) {
-        activeReservation = updatedRes;
-        saveRenderCache();
-        const cardEl = btnEl.closest('[data-res-card]');
-        if (cardEl) {
-          cardEl.outerHTML = renderReservationCard(updatedRes, null);
+      // Merge authoritative payment check details (receipt, live gateway status)
+      if (paymentCheck) {
+        if (paymentCheck.receiptNumber) updatedRes.receiptNumber = paymentCheck.receiptNumber;
+        if (paymentCheck.status === 'successful') {
+          updatedRes.paymentStatus = 'successful';
+          if (updatedRes.balanceRemaining <= 0) updatedRes.status = 'confirmed';
+        } else if (paymentCheck.status === 'failed' || paymentCheck.status === 'declined') {
+          updatedRes.paymentStatus = 'failed';
         }
+      }
+
+      // Preserve checkout link on card if payment is still pending
+      if (existingCheckoutUrl && updatedRes.status === 'pending_payment') {
+        updatedRes.latestPayment = {
+          ...(updatedRes.latestPayment || {}),
+          merchantTxnRef: cardPayRef,
+          checkoutUrl: existingCheckoutUrl,
+          providerLabel: existingProviderLabel,
+        };
+      }
+
+      const checkedAt = timeStr();
+      if (updatedRes.status === 'confirmed' || updatedRes.paymentStatus === 'successful') {
+        updatedRes.lastCheckedNote = updatedRes.receiptNumber
+          ? `Verified at ${checkedAt} — Payment confirmed (Receipt: ${updatedRes.receiptNumber}).`
+          : `Verified at ${checkedAt} — Payment confirmed!`;
+      } else if (updatedRes.paymentStatus === 'failed') {
+        updatedRes.lastCheckedNote = `Checked at ${checkedAt} — Payment was not successful. Ask me for a fresh payment link to retry.`;
+      } else {
+        updatedRes.lastCheckedNote = `Checked live with Hosila at ${checkedAt} — still showing ${String(updatedRes.paymentStatus || 'pending').toUpperCase()}${cardPayRef ? ` (${cardPayRef})` : ''}. If you were just debited, wait 15 seconds and check again or contact Front Desk.`;
+      }
+
+      activeReservation = updatedRes;
+      if (cardPayRef) lastPayRef = cardPayRef;
+
+      // Sync latest status into stored chatHistory cards so page reload reflects confirmed state
+      for (const m of chatHistory) {
+        if (!Array.isArray(m.cards)) continue;
+        for (const c of m.cards) {
+          if (c.reservation && c.reservation.bookingReference === updatedRes.bookingReference) {
+            c.reservation = updatedRes;
+          }
+        }
+      }
+      saveRenderCache();
+
+      if (cardEl) {
+        cardEl.outerHTML = renderReservationCard(updatedRes, null);
       }
     } catch (err) {
       btnEl.textContent = orig;
