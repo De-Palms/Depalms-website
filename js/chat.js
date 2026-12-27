@@ -20,13 +20,14 @@
   const CACHE_KEY = 'dp_chat_hosila_v1';
 
   const WELCOME_TEXT =
-    'Hey there! Welcome to De Palms Hotel Port Harcourt 👋\n\nI’m here if you’d like to chat about our rooms, dining, or anything about your stay—and whenever you’re ready, I can check live availability and help you book right here.';
+    'Welcome to De Palms Hotel, Port Harcourt. It is a pleasure to assist you today.\n\nTo help me personalize your experience and check if you already have a guest profile with us, could you kindly share your email address and phone number?';
 
   /* ─── State ─────────────────────────────────────────────── */
 
   let chatHistory = [];
   let activeReservation = null;
   let lastPayRef = null;
+  let guestProfile = null;
   let cachedRooms = [];
   let isWaiting = false;
   let isOpen = false;
@@ -93,6 +94,7 @@
         history: chatHistory.slice(-40),
         activeReservation,
         lastPayRef,
+        guestProfile,
         cachedAt: Date.now(),
       }));
     } catch { /* ignore quota errors */ }
@@ -737,10 +739,12 @@
       chatHistory = cached.history;
       activeReservation = cached.activeReservation || null;
       lastPayRef = cached.lastPayRef || null;
+      guestProfile = cached.guestProfile || null;
     } else {
       chatHistory = [];
       activeReservation = null;
       lastPayRef = null;
+      guestProfile = null;
     }
     renderFullHistory();
 
@@ -782,7 +786,7 @@
         body: JSON.stringify({
           message: text,
           history: priorHistory,
-          context: { activeReservation, lastPayRef },
+          context: { activeReservation, lastPayRef, guestProfile },
           stream: true,
         }),
       });
@@ -858,6 +862,7 @@
 
       if (data.reservation) activeReservation = data.reservation;
       if (data.lastPayRef) lastPayRef = data.lastPayRef;
+      if (data.guestProfile) guestProfile = data.guestProfile;
 
       const cardsHtml = renderCardsHtml(data.cards);
       const reply = data.reply || streamedText || 'Thank you. Our front desk remains at your complete disposal.';
@@ -996,6 +1001,7 @@
       chatHistory = [];
       activeReservation = null;
       lastPayRef = null;
+      guestProfile = null;
       renderFullHistory();
     });
 

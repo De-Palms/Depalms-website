@@ -18,6 +18,7 @@ export async function handleChatRoute(request, env, pathname) {
   const historyMessages = Array.isArray(body.history) ? body.history.slice(-14) : [];
   const activeReservation = body.context?.activeReservation || null;
   const lastPayRef = sanitizeText(body.context?.lastPayRef || '', 100) || null;
+  const guestProfile = body.context?.guestProfile || null;
   const requestOrigin = new URL(request.url).origin;
 
   const cachedRooms = await getCachedHosilaRooms(env).catch(() => []);
@@ -40,6 +41,7 @@ export async function handleChatRoute(request, env, pathname) {
             userText,
             activeReservation,
             lastPayRef,
+            guestProfile,
             requestOrigin,
             cachedRooms,
             onTextDelta: (deltaText) => {
@@ -52,6 +54,7 @@ export async function handleChatRoute(request, env, pathname) {
             cards: result.cards,
             reservation: result.reservation,
             lastPayRef: result.lastPayRef,
+            guestProfile: result.guestProfile,
             modelUsed: result.modelUsed,
             aiUnavailable: false,
           });
@@ -96,6 +99,7 @@ export async function handleChatRoute(request, env, pathname) {
       userText,
       activeReservation,
       lastPayRef,
+      guestProfile,
       requestOrigin,
       cachedRooms,
     });
@@ -105,6 +109,7 @@ export async function handleChatRoute(request, env, pathname) {
       cards: result.cards,
       reservation: result.reservation,
       lastPayRef: result.lastPayRef,
+      guestProfile: result.guestProfile,
       modelUsed: result.modelUsed,
       aiUnavailable: false,
     });
