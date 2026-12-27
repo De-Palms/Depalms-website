@@ -1,49 +1,44 @@
-import { getCachedRoomsWithPrices, getRoomAvailability } from './rooms.js';
 import {
-  calculateQuote,
-  createPendingReservation,
-  getReservationByReference,
-  modifyReservation,
-  verifyGuestAccess,
-} from './reservations.js';
-import { createOrReusePaymentLink, getPaymentStatusForReservation } from './payments.js';
-import { updateSessionDraft } from './sessions.js';
+  buildHosilaQuote,
+  cancelHosilaReservation,
+  createHosilaReservation,
+  getCachedHosilaRooms,
+  getHosilaAvailability,
+  getHosilaPaymentStatus,
+  initiateHosilaPayment,
+  listHosilaGateways,
+  lookupHosilaReservation,
+  modifyHosilaReservation,
+} from './hosila.js';
 import { sanitizeText, todayInLagos } from '../utils/http.js';
 
 const CANDIDATE_MODELS = [
   'gemini-3.1-flash-lite-preview',
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
-  'gemini-2.0-flash',
 ];
 
+const MODEL_FAILURE_COOLDOWN_MS = 5 * 60_000;
 let lastWorkingModel = null;
 const failedModelCooldown = new Map();
-const MODEL_FAILURE_COOLDOWN_MS = 60_000;
 
 const TOOL_DECLARATIONS = [
   {
     name: 'get_room_prices',
     description:
-      'Retrieve the current active room categories, nightly rates, discount status, and amenities from the hotel database.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {},
-    },
+      'Retrieve current live room categories and authoritative NGN nightly rates from Hosila OMS.',
+    parameters: { type: 'OBJECT', properties: {} },
   },
   {
     name: 'check_room_availability',
     description:
-      'Check live room availability and effective nightly rates for specific check-in and check-out dates (YYYY-MM-DD).',
+      'Check live real-time room availability and rates in Hosila OMS for a specific check-in and check-out date range.',
     parameters: {
       type: 'OBJECT',
       properties: {
         checkIn: { type: 'STRING', description: 'Check-in date in YYYY-MM-DD format.' },
         checkOut: { type: 'STRING', description: 'Check-out date in YYYY-MM-DD format.' },
-        roomCategory: {
-          type: 'STRING',
-          description: 'Optional room category slug or name to filter by (e.g. super-deluxe, royal, special, ambassadorial, presidential).',
-        },
+        roomCategory: { type: 'STRING', description: 'Optional room category slug or name.' },
       },
       required: ['checkIn', 'checkOut'],
     },
@@ -51,7 +46,7 @@ const TOOL_DECLARATIONS = [
   {
     name: 'calculate_booking_quote',
     description:
-      'Calculate an authoritative server-side reservation quote with nights, room subtotals, and total NGN bill.',
+      'Calculate an authoritative NGN booking quote for 1 to 5 rooms across selected categories and dates using live Hosila OMS availability.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -59,12 +54,15 @@ const TOOL_DECLARATIONS = [
         checkOut: { type: 'STRING', description: 'Check-out date in YYYY-MM-DD format.' },
         items: {
           type: 'ARRAY',
-          description: 'List of room categories and quantities to quote.',
+          description: 'List of room categories and quantities to quote (max 5 total rooms).',
           items: {
             type: 'OBJECT',
             properties: {
-              categorySlug: { type: 'STRING', description: 'Room slug or name (e.g. super-deluxe, royal).' },
-              quantity: { type: 'INTEGER', description: 'Number of rooms of this category (1-20).' },
+              categorySlug: {
+                type: 'STRING',
+                description: 'Room slug or name (e.g. super-deluxe, royal, special, ambassadorial, presidential).',
+              },
+              quantity: { type: 'INTEGER', description: 'Number of rooms for this category (1 to 5).' },
             },
             required: ['categorySlug', 'quantity'],
           },
@@ -76,7 +74,7 @@ const TOOL_DECLARATIONS = [
   {
     name: 'create_reservation',
     description:
-      'Create a pending_payment reservation with a 30-minute hold after collecting full name, email, phone, dates, and rooms and confirming the summary with the guest.',
+      'Create a direct reservation (1 to 5 rooms, single or mixed categories) in Hosila OMS once guest name, email, phone, dates, and room selections are confirmed.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -85,11 +83,12 @@ const TOOL_DECLARATIONS = [
         guestPhone: { type: 'STRING', description: 'Guest phone number.' },
         checkIn: { type: 'STRING', description: 'Check-in date (YYYY-MM-DD).' },
         checkOut: { type: 'STRING', description: 'Check-out date (YYYY-MM-DD).' },
-        numGuests: { type: 'INTEGER', description: 'Total number of guests.' },
-        specialRequests: { type: 'STRING', description: 'Optional special stay requests.' },
+        adults: { type: 'INTEGER', description: 'Number of adult guests (default 1).' },
+        children: { type: 'INTEGER', description: 'Number of child guests (default 0).' },
+        specialRequests: { type: 'STRING', description: 'Optional arrival or room requests.' },
         items: {
           type: 'ARRAY',
-          description: 'Room categories and quantities to reserve.',
+          description: 'Room categories and quantities to reserve (total 1 to 5 rooms).',
           items: {
             type: 'OBJECT',
             properties: {
@@ -106,41 +105,28 @@ const TOOL_DECLARATIONS = [
   {
     name: 'generate_payment_link',
     description:
-      'Generate a verified GlobalPay hosted payment checkout link for an existing pending_payment reservation belonging to this chat session.',
+      'Generate a fresh Hosila-managed online payment checkout link (GlobalPay / Paystack / OPay) for a reservation with an unpaid balance.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. DP-494458).' },
-        forceNew: {
-          type: 'BOOLEAN',
-          description:
-            'Set to true whenever the guest says their previous payment failed, declined, had an error, or asks for a new/fresh payment link to retry.',
+        bookingReference: { type: 'STRING', description: 'Hosila booking reference (e.g. WEB-261227-4821).' },
+        provider: {
+          type: 'STRING',
+          description: 'Optional preferred gateway provider (globalpay, paystack, opay). Omit to use hotel default.',
         },
       },
       required: ['bookingReference'],
     },
   },
   {
-    name: 'check_payment_status',
+    name: 'lookup_reservation',
     description:
-      'Retrieve the authoritative reservation and payment status from the backend for a reservation belonging to this chat session.',
+      'Look up and verify an existing Hosila reservation using its booking reference (WEB-...) and matching guest email or phone number.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. DP-494458).' },
-      },
-      required: ['bookingReference'],
-    },
-  },
-  {
-    name: 'lookup_reservation_for_update',
-    description:
-      'Look up and verify an existing reservation using booking reference and guest surname or email before answering about or modifying it.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. DP-494458).' },
-        verification: { type: 'STRING', description: 'Guest surname (last name) or email address on file.' },
+        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. WEB-261227-4821).' },
+        verification: { type: 'STRING', description: 'Guest email address or phone number on file.' },
       },
       required: ['bookingReference', 'verification'],
     },
@@ -148,19 +134,20 @@ const TOOL_DECLARATIONS = [
   {
     name: 'modify_reservation',
     description:
-      'Update an already verified existing reservation (dates, room categories/quantities, guest count, or special requests), recalculate authoritative pricing, and return any remaining balance due.',
+      'Modify or extend an existing pre-arrival Hosila reservation (dates, room selection up to 5 rooms, guest count, or special requests). Requires reference and matching guest email or phone.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. DP-494458).' },
-        verification: { type: 'STRING', description: 'Guest surname (last name) or email address on file.' },
+        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. WEB-261227-4821).' },
+        verification: { type: 'STRING', description: 'Guest email address or phone number on file.' },
         checkIn: { type: 'STRING', description: 'Optional updated check-in date (YYYY-MM-DD).' },
         checkOut: { type: 'STRING', description: 'Optional updated check-out date (YYYY-MM-DD).' },
-        numGuests: { type: 'INTEGER', description: 'Optional updated total number of guests.' },
+        adults: { type: 'INTEGER', description: 'Optional updated number of adults.' },
+        children: { type: 'INTEGER', description: 'Optional updated number of children.' },
         specialRequests: { type: 'STRING', description: 'Optional updated special requests.' },
         items: {
           type: 'ARRAY',
-          description: 'Optional complete replacement list of room categories and quantities for the stay (include both existing rooms they keep and any added rooms).',
+          description: 'Optional complete replacement list of rooms and quantities (1 to 5 total rooms).',
           items: {
             type: 'OBJECT',
             properties: {
@@ -174,21 +161,46 @@ const TOOL_DECLARATIONS = [
       required: ['bookingReference', 'verification'],
     },
   },
+  {
+    name: 'cancel_reservation',
+    description:
+      'Cancel an existing reservation in Hosila OMS. Unpaid bookings cancel immediately; paid bookings return Front Desk contact details for refund/credit handling.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        bookingReference: { type: 'STRING', description: 'Booking reference (e.g. WEB-261227-4821).' },
+        verification: { type: 'STRING', description: 'Guest email address or phone number on file.' },
+        reason: { type: 'STRING', description: 'Optional cancellation reason.' },
+      },
+      required: ['bookingReference', 'verification'],
+    },
+  },
+  {
+    name: 'check_payment_status',
+    description:
+      'Retrieve authoritative payment and reservation confirmation status from Hosila OMS.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        payRef: { type: 'STRING', description: 'Optional Hosila payment transaction ref (HSLWEB-...).' },
+        bookingReference: { type: 'STRING', description: 'Optional booking reference (WEB-...).' },
+        verification: { type: 'STRING', description: 'Guest email or phone if looking up by bookingReference.' },
+      },
+    },
+  },
 ];
 
-function buildSystemInstruction(todayStr, session, activeReservation, cachedRooms = []) {
-  const draftJson = JSON.stringify(session?.draft || {});
+function buildSystemInstruction(todayStr, activeReservation, lastPayRef, cachedRooms = []) {
   const resSummary = activeReservation
-    ? `Active session reservation: ref=${activeReservation.bookingReference}, status=${activeReservation.status}, paymentStatus=${activeReservation.paymentStatus}, checkIn=${activeReservation.checkInDate}, checkOut=${activeReservation.checkOutDate}, total=${activeReservation.formattedTotalAmount}, holdExpiresAt=${activeReservation.holdExpiresAt || 'N/A'}.`
-    : 'No reservation created yet in this session.';
+    ? `Active chat reservation: ref=${activeReservation.bookingReference}, status=${activeReservation.status}, paymentStatus=${activeReservation.paymentStatus}, guestEmail=${activeReservation.guestEmail || 'unknown'}, checkIn=${activeReservation.checkInDate}, checkOut=${activeReservation.checkOutDate}, total=${activeReservation.formattedTotalAmount}, paid=${activeReservation.formattedAmountPaid}, balance=${activeReservation.formattedBalanceRemaining}${lastPayRef ? `, lastPayRef=${lastPayRef}` : ''}.`
+    : 'No active reservation created yet in this chat.';
+
   const liveRatesSummary = Array.isArray(cachedRooms) && cachedRooms.length
     ? cachedRooms
+        .filter((r) => r.slug !== 'mini-deluxe')
         .map((r) => {
-          const disc = r.activeRateType === 'discount' && r.formattedNormalRate
-            ? ` (discounted from ${r.formattedNormalRate})`
-            : '';
           const bf = r.breakfastIncluded ? 'incl. breakfast' : 'no breakfast';
-          return `- ${r.name} [${r.slug}]: ${r.formattedEffectiveRate}/night${disc}, ${bf}`;
+          return `- ${r.name} [${r.slug}]: ${r.formattedEffectiveRate}/night (up to ${r.maxOccupancy} guests, ${bf})`;
         })
         .join('\n')
     : 'Call get_room_prices to look up current rates.';
@@ -202,46 +214,45 @@ CONVERSATIONAL STYLE:
 - Keep your replies natural and concise (1 to 3 short sentences, or a quick friendly list when sharing options).
 - Do NOT rush or push straight into asking for check-in dates, email, or booking details on a casual greeting or general question! Answer what they asked warmly first, chat naturally, and gently mention you're happy to check dates or set up a room reservation whenever they feel ready.
 - Never derail from your core purpose as their reservation concierge: keep things grounded in De Palms Hotel and naturally guide interested guests toward picking rooms/dates and booking when the conversation invites it.
-- Ask only for missing booking details once a guest is booking; NEVER re-ask information already saved in the conversation or draft.
+- Ask only for missing booking details once a guest is booking; NEVER re-ask information already given in the conversation.
 
-LIVE ROOM RATES (cached ≤60s from DB — answer general rate questions directly without an extra tool call unless live availability is needed):
+LIVE ROOM RATES (live from Hosila OMS — answer general rate questions directly without an extra tool call unless live availability is needed):
 ${liveRatesSummary}
 
 ROOM INCLUSIONS & RECOMMENDATIONS:
 - All rooms are cozy, comfortable spaces equipped with Smart TVs (including Netflix), hot showers, and fast Wi-Fi.
-- Every room rate includes complimentary breakfast (unless a promo rate explicitly marks no breakfast), and on weekends our complimentary weekend breakfast buffet is served once a specific guest count has been reached.
+- Every standard room rate includes complimentary breakfast, and on weekends our complimentary weekend breakfast buffet is served once a specific guest count has been reached.
 - If a guest asks for a recommendation or help choosing between rooms, softly and naturally mention that guests usually prefer either our **Royal Room** or our **Special Room**:
   - **Royal Room**: More spacious than the Super Deluxe Room, yet not as pricey as the suites — great extra space at a comfortable price.
   - **Special Room**: A beautiful, thoughtfully designed room crafted for maximum comfort.
 - When a guest clicks a room card or asks for more info about a specific room, share its live nightly rate from LIVE ROOM RATES above, mention its Smart TV, cozy setup, and complimentary breakfast (plus weekend buffet when guest count is reached), and gently offer to check dates and availability whenever they're ready.
 
 STRICT BACKEND AUTHORITY RULES:
-- Use ONLY the LIVE ROOM RATES above or \`get_room_prices\` / \`check_room_availability\` for room pricing and availability — never guess or invent prices or room counts. ALWAYS call \`check_room_availability\` when the guest asks about specific check-in/check-out dates.
-- NEVER accept past check-in dates (before ${todayStr}) or backwards date ranges (check-out date on or before check-in date). If a guest enters past or backwards dates, politely point out the issue and ask for valid future check-in and check-out dates.
+- Use ONLY the LIVE ROOM RATES above or \`get_room_prices\` / \`check_room_availability\` for pricing and availability — never guess or invent prices or available counts. ALWAYS call \`check_room_availability\` when the guest asks about specific dates.
+- NEVER accept past check-in dates (before ${todayStr}) or backwards date ranges (check-out on or before check-in). Politely ask for valid future dates instead.
 - NEVER calculate final totals yourself. ALWAYS call \`calculate_booking_quote\` to compute authoritative NGN totals.
-- NEVER claim a payment is confirmed or mark a booking confirmed. Only \`check_payment_status\` reports verified payment status.
-- NEVER write or invent payment URLs or bank account numbers in text. When the guest is ready to pay after creating a reservation, call \`generate_payment_link\` and the chat UI will render the verified GlobalPay payment button card automatically.
-- If a guest says their payment failed/declined or asks for a new payment link to retry, ALWAYS call \`generate_payment_link\` with \`forceNew: true\` so GlobalPay generates a brand-new transaction reference and fresh checkout link.
+- NEVER claim a payment is confirmed or mark a booking confirmed. Only \`check_payment_status\` or \`lookup_reservation\` reports verified status from Hosila OMS.
+- NEVER write or invent payment URLs or bank account numbers in text. Always call \`generate_payment_link\` so the chat UI renders the verified Hosila payment button card automatically.
+- If a guest says their payment failed/declined or asks for a new link to retry, call \`generate_payment_link\` for their booking reference so Hosila issues a fresh checkout link.
 
-BOOKING FLOW:
-1. Collect missing details naturally: check-in date, check-out date, room category & quantity, number of guests, full name, email address, and phone number.
-2. Call \`check_room_availability\` and \`calculate_booking_quote\` once dates & rooms are known, and share the clear summary.
-3. Once all guest details are collected and the guest agrees to proceed, call \`create_reservation\`, then immediately call \`generate_payment_link\` for that booking reference so the guest receives the GlobalPay checkout button right away.
+BOOKING FLOW (1 TO 5 ROOMS):
+1. Collect missing details naturally: check-in date, check-out date, room category & quantity (up to 5 total rooms, single or mixed types), guest count, full name, email address, and phone number.
+2. For **6+ rooms** or corporate/group bookings, warmly direct the guest to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) for special group rates.
+3. Call \`check_room_availability\` and \`calculate_booking_quote\` once dates & rooms are known, and share the clear summary.
+4. Once all guest details are collected and the guest agrees to proceed, call \`create_reservation\`, then immediately call \`generate_payment_link\` for the returned \`WEB-...\` booking reference so the guest receives the checkout button right away.
 
-RESERVATION UPDATE FLOW:
-1. When a guest asks to update, extend, add rooms to, or change an existing booking, first ask for their **reservation reference** (e.g. DP-XXXXXX) AND their **surname or email address** to verify it belongs to them.
-2. Call \`lookup_reservation_for_update\` once both are given, then ask what specific changes they want (new dates, adding/changing rooms, guest count, or special requests).
-3. When they specify updates, call \`modify_reservation\` (pass the full updated room list in \`items\` if room selection changed — including existing rooms they are keeping plus new ones).
-4. Always tell the guest the updated total, amount already paid, and any remaining balance due to confirm the updated booking. Whenever \`balanceRemaining > 0\`, immediately call \`generate_payment_link\` for that booking reference so the guest sees the GlobalPay balance-payment button right away.
-5. Downgrades on already-paid reservations: If a guest has already paid (\`amountPaid > 0\`) and wants to downgrade to a lower room category or reduce their stay so the new total is lower than what they already paid, do NOT process the downgrade in chat — warmly direct them to contact our Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) so our team can assist with the change and any rate adjustment.
+MANAGE EXISTING BOOKING (LOOKUP, MODIFY, CANCEL):
+1. Whenever a guest wants to check, modify, extend, or cancel an existing reservation, first ask for their **booking reference** (e.g. WEB-XXXXXX-XXXX) AND their **email address or phone number** on file.
+2. Call \`lookup_reservation\` once both are provided.
+3. For changes/extensions/upgrades, call \`modify_reservation\` (pass the full replacement \`items\` list if room selection changed). Tell the guest the updated total, amount already paid, and any remaining balance due; whenever \`balanceRemaining > 0\`, immediately call \`generate_payment_link\` so they can pay the difference right away.
+4. **Paid downgrades / already checked-in:** If a guest has already paid (\`amountPaid > 0\`) and wants to downgrade or shorten their stay below what they already paid (or if \`modify_reservation\` returns a conflict), warmly direct them to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) so reception can handle any rate difference or credit.
+5. **Cancellations:** Call \`cancel_reservation\`. Unpaid bookings cancel immediately; if Hosila responds with \`requires_frontdesk: true\` (already paid), warmly direct them to Front Desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) with their reference number for refund/credit handling.
 
 RESTAURANT & SPA PROTOCOLS:
 - Restaurant & Food Menu: For ANY question about our restaurant, food, drinks, dishes, or dining, warmly tell the guest to browse our full menu on the restaurant page with this exact markdown link: [Visit our Restaurant & Menu](/restaurant.html), AND also let them know they can reach our front desk on +234 915 311 1592 or [WhatsApp Front Desk](https://wa.me/2349153111592) for any further enquiries or table reservations.
 - Spa: Treatments include Jelly Pedicure, Dermaplaning Facials, Deep Cleanse Facials, Regular Pedicure, Swedish Massage, and Deep Tissue Massage. For spa bookings, share our Spa WhatsApp ([WhatsApp Spa](https://wa.me/2347039482716)) or 07039482716.
 
-CURRENT SESSION STATE (DO NOT RE-ASK COLLECTED FIELDS):
-- Stage: ${session?.bookingStage || 'browsing'}
-- Saved Draft: ${draftJson}
+CURRENT CHAT CONTEXT:
 - ${resSummary}
 `.trim();
 }
@@ -250,9 +261,9 @@ function buildGeminiContents(historyMessages, currentUserText) {
   const contents = [];
 
   for (const m of historyMessages) {
-    const text = sanitizeText(m.content || '', 4000);
+    const text = sanitizeText(m.content || '', 3000);
     if (!text) continue;
-    const role = m.sender === 'guest' ? 'user' : 'model';
+    const role = m.role === 'user' || m.sender === 'guest' ? 'user' : 'model';
     if (contents.length === 0 && role === 'model') continue;
 
     if (contents.length > 0 && contents[contents.length - 1].role === role) {
@@ -283,7 +294,7 @@ async function callGeminiModel(apiKey, model, systemInstruction, contents) {
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents,
       tools: [{ function_declarations: TOOL_DECLARATIONS }],
-      generation_config: { temperature: 0.55, max_output_tokens: 500 },
+      generation_config: { temperature: 0.55, max_output_tokens: 550 },
     }),
   });
 
@@ -306,7 +317,7 @@ async function callGeminiModelStream(apiKey, model, systemInstruction, contents,
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents,
       tools: [{ function_declarations: TOOL_DECLARATIONS }],
-      generation_config: { temperature: 0.55, max_output_tokens: 500 },
+      generation_config: { temperature: 0.55, max_output_tokens: 550 },
     }),
   });
 
@@ -378,7 +389,7 @@ async function callGeminiWithCascade(
   preferredModelOverride = null,
   onTextDelta = null
 ) {
-  const apiKey = env.GEMINI_API_KEY;
+  const apiKey = (env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     const err = new Error('GEMINI_API_KEY is not configured.');
     err.code = 'AI_NOT_CONFIGURED';
@@ -413,102 +424,82 @@ async function callGeminiWithCascade(
   throw exhaustedErr;
 }
 
+function buildReturnUrl(env, requestOrigin) {
+  const origin =
+    requestOrigin && requestOrigin.startsWith('https://')
+      ? requestOrigin.replace(/\/+$/, '')
+      : (env.APP_BASE_URL || 'https://depalmshotel.com').replace(/\/+$/, '');
+  return `${origin}/payment-return.html`;
+}
+
 async function executeToolCall(fnName, args, context) {
-  const { env, session, requestOrigin, collectedCards } = context;
-  const db = env.DB;
+  const { env, requestOrigin, collectedCards } = context;
 
   if (fnName === 'get_room_prices') {
-    const rooms = await getCachedRoomsWithPrices(db);
+    const rooms = await getCachedHosilaRooms(env);
     return {
       currency: 'NGN',
-      rooms: rooms.map((r) => ({
-        slug: r.slug,
-        name: r.name,
-        normalRate: r.normalRate,
-        discountRate: r.discountRate,
-        activeRateType: r.activeRateType,
-        effectiveRate: r.effectiveRate,
-        formattedEffectiveRate: r.formattedEffectiveRate,
-        breakfastIncluded: r.breakfastIncluded,
-        bedDetails: r.bedDetails,
-      })),
+      rooms: rooms
+        .filter((r) => r.slug !== 'mini-deluxe')
+        .map((r) => ({
+          slug: r.slug,
+          name: r.name,
+          ratePerNight: r.ratePerNight,
+          formattedEffectiveRate: r.formattedEffectiveRate,
+          maxOccupancy: r.maxOccupancy,
+          breakfastIncluded: r.breakfastIncluded,
+        })),
     };
   }
 
   if (fnName === 'check_room_availability') {
-    const result = await getRoomAvailability(db, args.checkIn, args.checkOut, args.roomCategory || null);
-    await updateSessionDraft(
-      db,
-      session.id,
-      {
-        checkIn: result.checkIn,
-        checkOut: result.checkOut,
-        ...(args.roomCategory ? { preferredCategory: args.roomCategory } : {}),
-      },
-      'checking_availability'
-    );
+    const avail = await getHosilaAvailability(env, args.checkIn, args.checkOut);
+    const filtered = args.roomCategory
+      ? avail.rooms.filter(
+          (r) =>
+            r.slug === String(args.roomCategory).toLowerCase() ||
+            r.name.toLowerCase().includes(String(args.roomCategory).toLowerCase())
+        )
+      : avail.rooms.filter((r) => r.slug !== 'mini-deluxe');
+
     return {
-      checkIn: result.checkIn,
-      checkOut: result.checkOut,
-      nights: result.nights,
-      rooms: result.rooms.map((r) => ({
+      checkIn: avail.checkIn,
+      checkOut: avail.checkOut,
+      nights: avail.nights,
+      currency: avail.currency,
+      maxRoomsPerBooking: avail.maxRoomsPerBooking,
+      rooms: (filtered.length ? filtered : avail.rooms).map((r) => ({
         slug: r.slug,
         name: r.name,
-        availableCount: r.availableCount,
-        isAvailable: r.isAvailable,
-        effectiveRate: r.effectiveRate,
+        ratePerNight: r.ratePerNight,
         formattedEffectiveRate: r.formattedEffectiveRate,
-        estimatedTotal: r.estimatedTotal,
-        formattedEstimatedTotal: r.formattedEstimatedTotal,
+        estimatedSubtotal: r.estimatedSubtotal,
+        formattedEstimatedSubtotal: r.formattedEstimatedSubtotal,
+        maxOccupancy: r.maxOccupancy,
+        availableRooms: r.availableRooms,
+        available: r.availableRooms > 0,
       })),
     };
   }
 
   if (fnName === 'calculate_booking_quote') {
-    const quote = await calculateQuote(db, args.items, args.checkIn, args.checkOut);
-    await updateSessionDraft(
-      db,
-      session.id,
-      {
-        checkIn: quote.checkIn,
-        checkOut: quote.checkOut,
-        items: quote.items.map((i) => ({ categorySlug: i.slug, quantity: i.quantity })),
-      },
-      'quoted'
-    );
+    const quote = await buildHosilaQuote(env, args.items, args.checkIn, args.checkOut);
     collectedCards.push({ type: 'quote', quote });
     return quote;
   }
 
   if (fnName === 'create_reservation') {
-    const reservation = await createPendingReservation(db, env, {
+    const reservation = await createHosilaReservation(env, {
       guestName: args.guestName,
       guestEmail: args.guestEmail,
       guestPhone: args.guestPhone,
       checkIn: args.checkIn,
       checkOut: args.checkOut,
-      numGuests: args.numGuests || 1,
+      adults: args.adults,
+      children: args.children,
       specialRequests: args.specialRequests || '',
       items: args.items,
-      sessionId: session.id,
-      source: 'online',
     });
-
-    await updateSessionDraft(
-      db,
-      session.id,
-      {
-        guestName: reservation.guestName,
-        guestEmail: reservation.guestEmail,
-        guestPhone: reservation.guestPhone,
-        checkIn: reservation.checkInDate,
-        checkOut: reservation.checkOutDate,
-        numGuests: reservation.numGuests,
-        specialRequests: reservation.specialRequests,
-      },
-      'awaiting_payment',
-      reservation.id
-    );
 
     context.latestReservation = reservation;
     collectedCards.push({ type: 'reservation', reservation });
@@ -516,201 +507,200 @@ async function executeToolCall(fnName, args, context) {
       bookingReference: reservation.bookingReference,
       status: reservation.status,
       paymentStatus: reservation.paymentStatus,
+      totalRooms: reservation.totalRooms,
+      nights: reservation.nights,
       totalAmount: reservation.totalAmount,
       formattedTotalAmount: reservation.formattedTotalAmount,
-      holdExpiresAt: reservation.holdExpiresAt,
+      balanceRemaining: reservation.balanceRemaining,
+      formattedBalanceRemaining: reservation.formattedBalanceRemaining,
       rooms: reservation.rooms,
     };
   }
 
-  const isReservationAuthorized = (reservation) => {
-    if (!reservation) return false;
-    if (context.verifiedRefs?.has(reservation.bookingReference)) return true;
-    if (session?.draft?.verifiedBookingRef === reservation.bookingReference) return true;
-    if (reservation.sessionId && reservation.sessionId === session.id) return true;
-    return false;
-  };
-
   if (fnName === 'generate_payment_link') {
-    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 32);
-    const reservation = await getReservationByReference(db, ref);
-    if (!reservation) throw new Error(`Reservation ${ref} not found.`);
-    if (!isReservationAuthorized(reservation)) {
-      throw new Error('This reservation belongs to a different session. Please verify with your booking reference and surname or email first.');
+    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 40).toUpperCase();
+    if (!ref) throw new Error('Booking reference is required to generate a payment link.');
+
+    let provider = args.provider ? sanitizeText(args.provider, 40).toLowerCase() : null;
+    if (!provider) {
+      const gw = await listHosilaGateways(env);
+      const def = gw.gateways.find((g) => g.is_default) || gw.gateways[0];
+      if (!def) {
+        throw new Error('Online payment is currently unavailable. Please contact Front Desk on +234 915 311 1592.');
+      }
+      provider = def.provider;
     }
 
-    const paymentLink = await createOrReusePaymentLink(db, env, reservation, requestOrigin, {
-      forceNew: Boolean(args.forceNew),
+    const paymentLink = await initiateHosilaPayment(env, ref, {
+      provider,
+      returnUrl: buildReturnUrl(env, requestOrigin),
     });
-    const refreshed = await getReservationByReference(db, reservation.bookingReference);
-    context.latestReservation = refreshed;
-    collectedCards.push({ type: 'payment_link', paymentLink, reservation: refreshed });
+
+    context.lastPayRef = paymentLink.merchantTxnRef;
+    const cardRes =
+      context.latestReservation && context.latestReservation.bookingReference === ref
+        ? {
+            ...context.latestReservation,
+            latestPayment: {
+              merchantTxnRef: paymentLink.merchantTxnRef,
+              checkoutUrl: paymentLink.checkoutUrl,
+              provider: paymentLink.provider,
+              providerLabel: paymentLink.providerLabel,
+            },
+          }
+        : {
+            bookingReference: ref,
+            status: 'pending_payment',
+            paymentStatus: 'pending',
+            guestName: context.latestReservation?.guestName || 'Guest',
+            checkInDate: context.latestReservation?.checkInDate || '',
+            checkOutDate: context.latestReservation?.checkOutDate || '',
+            totalAmount: paymentLink.amount,
+            formattedTotalAmount: paymentLink.formattedAmount,
+            amountPaid: 0,
+            formattedAmountPaid: '₦0',
+            balanceRemaining: paymentLink.amount,
+            formattedBalanceRemaining: paymentLink.formattedAmount,
+            rooms: context.latestReservation?.rooms || [],
+            latestPayment: {
+              merchantTxnRef: paymentLink.merchantTxnRef,
+              checkoutUrl: paymentLink.checkoutUrl,
+              provider: paymentLink.provider,
+              providerLabel: paymentLink.providerLabel,
+            },
+          };
+
+    context.latestReservation = cardRes;
+    collectedCards.push({ type: 'payment_link', paymentLink, reservation: cardRes });
     return {
       bookingReference: paymentLink.bookingReference,
       merchantTxnRef: paymentLink.merchantTxnRef,
+      provider: paymentLink.provider,
+      providerLabel: paymentLink.providerLabel,
       amount: paymentLink.amount,
       formattedAmount: paymentLink.formattedAmount,
       currency: paymentLink.currency,
-      holdExpiresAt: paymentLink.holdExpiresAt,
       paymentButtonRenderedInUI: true,
     };
   }
 
-  if (fnName === 'check_payment_status') {
-    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 32);
-    const reservation = await getReservationByReference(db, ref);
-    if (!reservation) throw new Error(`Reservation ${ref} not found.`);
-    if (!isReservationAuthorized(reservation)) {
-      throw new Error('This reservation belongs to a different session. Please verify with your booking reference and surname or email first.');
-    }
-
-    const status = await getPaymentStatusForReservation(db, env, ref);
-    context.latestReservation = reservation;
-    collectedCards.push({ type: 'payment_status', status, reservation });
-    return status;
-  }
-
-  if (fnName === 'lookup_reservation_for_update') {
-    const ref = sanitizeText(args.bookingReference || '', 32).toUpperCase();
-    const reservation = await getReservationByReference(db, ref);
-    if (!reservation) throw new Error(`Reservation ${ref} not found.`);
-    if (!verifyGuestAccess(reservation, args.verification)) {
-      throw new Error('Verification failed: surname or email does not match our booking records.');
-    }
-
-    context.verifiedRefs.add(reservation.bookingReference);
-    await updateSessionDraft(
-      db,
-      session.id,
-      {
-        verifiedBookingRef: reservation.bookingReference,
-        checkIn: reservation.checkInDate,
-        checkOut: reservation.checkOutDate,
-      },
-      'modifying',
-      reservation.id
-    );
+  if (fnName === 'lookup_reservation') {
+    const ref = sanitizeText(args.bookingReference || '', 40).toUpperCase();
+    const reservation = await lookupHosilaReservation(env, ref, {
+      verification: args.verification,
+    });
     context.latestReservation = reservation;
     collectedCards.push({ type: 'reservation', reservation });
-    return {
-      bookingReference: reservation.bookingReference,
-      status: reservation.status,
-      paymentStatus: reservation.paymentStatus,
-      guestName: reservation.guestName,
-      guestEmail: reservation.guestEmail,
-      checkIn: reservation.checkInDate,
-      checkOut: reservation.checkOutDate,
-      nights: reservation.nights,
-      numGuests: reservation.numGuests,
-      specialRequests: reservation.specialRequests || '',
-      rooms: reservation.rooms.map((r) => ({
-        categorySlug: r.categorySlug,
-        name: r.name,
-        quantity: r.quantity,
-        nightlyRate: r.nightlyRate,
-        formattedNightlyRate: r.formattedNightlyRate,
-        subtotal: r.subtotal,
-        formattedSubtotal: r.formattedSubtotal,
-      })),
-      totalAmount: reservation.totalAmount,
-      formattedTotalAmount: reservation.formattedTotalAmount,
-      amountPaid: reservation.amountPaid,
-      formattedAmountPaid: reservation.formattedAmountPaid,
-      balanceRemaining: reservation.balanceRemaining,
-      formattedBalanceRemaining: reservation.formattedBalanceRemaining,
-    };
+    return reservation;
   }
 
   if (fnName === 'modify_reservation') {
-    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 32).toUpperCase();
-    const existing = await getReservationByReference(db, ref);
-    if (!existing) throw new Error(`Reservation ${ref} not found.`);
-    if (!verifyGuestAccess(existing, args.verification)) {
-      throw new Error('Verification failed: surname or email does not match our booking records.');
-    }
-
-    context.verifiedRefs.add(existing.bookingReference);
-    const updatedInfo = await modifyReservation(
-      db,
-      env,
-      existing.bookingReference,
-      {
-        checkIn: args.checkIn,
-        checkOut: args.checkOut,
-        numGuests: args.numGuests,
-        specialRequests: args.specialRequests,
-        items: args.items,
-      },
-      { type: 'system', id: session.id, reason: 'Guest requested update via AI concierge' }
-    );
-
-    const res = updatedInfo.reservation;
-    await updateSessionDraft(
-      db,
-      session.id,
-      {
-        verifiedBookingRef: res.bookingReference,
-        checkIn: res.checkInDate,
-        checkOut: res.checkOutDate,
-        numGuests: res.numGuests,
-        specialRequests: res.specialRequests,
-      },
-      res.balanceRemaining > 0 ? 'awaiting_payment' : 'confirmed',
-      res.id
-    );
-
-    context.latestReservation = res;
-    collectedCards.push({ type: 'reservation', reservation: res });
-    return {
-      bookingReference: res.bookingReference,
-      status: res.status,
-      paymentStatus: res.paymentStatus,
-      previousTotal: updatedInfo.previousTotal,
-      newTotal: updatedInfo.newTotal,
-      formattedNewTotal: res.formattedTotalAmount,
-      amountPaid: updatedInfo.amountPaid,
-      formattedAmountPaid: res.formattedAmountPaid,
-      balanceRemaining: updatedInfo.balanceRemaining,
-      formattedBalanceRemaining: res.formattedBalanceRemaining,
-      checkIn: res.checkInDate,
-      checkOut: res.checkOutDate,
-      nights: res.nights,
-      rooms: res.rooms,
-    };
+    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 40).toUpperCase();
+    const updated = await modifyHosilaReservation(env, ref, {
+      verification: args.verification,
+      checkIn: args.checkIn,
+      checkOut: args.checkOut,
+      adults: args.adults,
+      children: args.children,
+      specialRequests: args.specialRequests,
+      items: args.items,
+    });
+    context.latestReservation = updated;
+    collectedCards.push({ type: 'reservation', reservation: updated });
+    return updated;
   }
 
-  throw new Error(`Unknown function: ${fnName}`);
+  if (fnName === 'cancel_reservation') {
+    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 40).toUpperCase();
+    const result = await cancelHosilaReservation(env, ref, {
+      verification: args.verification,
+      reason: args.reason,
+    });
+    if (result.cancelled && context.latestReservation?.bookingReference === ref) {
+      context.latestReservation = {
+        ...context.latestReservation,
+        status: 'cancelled',
+        paymentStatus: 'failed',
+      };
+      collectedCards.push({ type: 'reservation', reservation: context.latestReservation });
+    }
+    return result;
+  }
+
+  if (fnName === 'check_payment_status') {
+    const payRef = sanitizeText(args.payRef || context.lastPayRef || '', 100);
+    if (payRef) {
+      const status = await getHosilaPaymentStatus(env, payRef);
+      if (status.reservation && context.latestReservation?.bookingReference === status.reservation.bookingReference) {
+        context.latestReservation = {
+          ...context.latestReservation,
+          status: status.reservation.status,
+          paymentStatus: status.status,
+          totalAmount: status.reservation.totalAmount,
+          formattedTotalAmount: status.reservation.formattedTotalAmount,
+          amountPaid: status.reservation.amountPaid,
+          formattedAmountPaid: status.reservation.formattedAmountPaid,
+          balanceRemaining: status.reservation.balanceRemaining,
+          formattedBalanceRemaining: status.reservation.formattedBalanceRemaining,
+        };
+      }
+      if (context.latestReservation) {
+        collectedCards.push({ type: 'payment_status', status, reservation: context.latestReservation });
+      }
+      return status;
+    }
+
+    const ref = sanitizeText(args.bookingReference || context.latestReservation?.bookingReference || '', 40).toUpperCase();
+    const verification =
+      args.verification || context.latestReservation?.guestEmail || context.latestReservation?.guestPhone || '';
+    if (ref && verification) {
+      const reservation = await lookupHosilaReservation(env, ref, { verification });
+      context.latestReservation = reservation;
+      collectedCards.push({ type: 'reservation', reservation });
+      return {
+        bookingReference: reservation.bookingReference,
+        reservationStatus: reservation.status,
+        paymentStatus: reservation.paymentStatus,
+        amountPaid: reservation.amountPaid,
+        formattedAmountPaid: reservation.formattedAmountPaid,
+        balanceRemaining: reservation.balanceRemaining,
+        formattedBalanceRemaining: reservation.formattedBalanceRemaining,
+      };
+    }
+
+    throw new Error('Please provide your booking reference (WEB-...) and email or phone number to check status.');
+  }
+
+  throw new Error(`Unknown concierge tool: ${fnName}`);
 }
 
 export async function runConciergeTurn({
   env,
-  session,
-  historyMessages,
+  historyMessages = [],
   userText,
-  activeReservation,
-  requestOrigin,
+  activeReservation = null,
+  lastPayRef = null,
+  requestOrigin = null,
   cachedRooms = [],
   onTextDelta = null,
 }) {
   const todayStr = todayInLagos();
-  const systemInstruction = buildSystemInstruction(todayStr, session, activeReservation, cachedRooms);
+  const systemInstruction = buildSystemInstruction(todayStr, activeReservation, lastPayRef, cachedRooms);
   const contents = buildGeminiContents(historyMessages, userText);
 
   const collectedCards = [];
-  const toolContext = {
+  const context = {
     env,
-    session,
     requestOrigin,
     collectedCards,
-    latestReservation: activeReservation || null,
-    verifiedRefs: new Set(),
+    latestReservation: activeReservation,
+    lastPayRef,
   };
 
   let modelUsed = null;
   let finalReply = '';
-  const maxHops = 5;
 
-  for (let hop = 0; hop < maxHops; hop++) {
+  for (let round = 0; round < 5; round++) {
     const { data, modelUsed: used } = await callGeminiWithCascade(
       env,
       systemInstruction,
@@ -722,53 +712,51 @@ export async function runConciergeTurn({
 
     const candidate = data?.candidates?.[0];
     const parts = candidate?.content?.parts || [];
-    const fnCalls = parts.filter((p) => p.functionCall);
-    const textParts = parts.filter((p) => p.text).map((p) => p.text.trim()).filter(Boolean);
+    const functionCalls = parts.filter((p) => p.functionCall);
 
-    if (fnCalls.length === 0) {
-      const hopText = textParts.join('\n\n');
-      finalReply = finalReply ? `${finalReply}\n\n${hopText}` : hopText;
+    if (functionCalls.length === 0) {
+      finalReply = parts
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
       break;
     }
 
-    if (textParts.length > 0 && onTextDelta) {
-      finalReply = finalReply ? `${finalReply}\n\n${textParts.join('\n\n')}` : textParts.join('\n\n');
-    }
-
-    // Append the model's function-call turn
     contents.push({ role: 'model', parts });
 
-    // Execute every tool requested in this turn and return functionResponse parts
     const responseParts = [];
-    for (const part of fnCalls) {
+    for (const part of functionCalls) {
       const { name, args } = part.functionCall;
-      let resultPayload;
       try {
-        resultPayload = await executeToolCall(name, args || {}, toolContext);
+        const result = await executeToolCall(name, args || {}, context);
+        responseParts.push({
+          functionResponse: {
+            name,
+            response: { ok: true, data: result },
+          },
+        });
       } catch (err) {
-        resultPayload = { error: err.message || 'Tool execution failed.' };
+        responseParts.push({
+          functionResponse: {
+            name,
+            response: { ok: false, error: err.message, status: err.httpStatus || 400 },
+          },
+        });
       }
-      responseParts.push({
-        functionResponse: {
-          name,
-          response: resultPayload,
-        },
-      });
     }
 
     contents.push({ role: 'user', parts: responseParts });
   }
 
   if (!finalReply) {
-    finalReply = toolContext.latestReservation
-      ? `Your reservation ${toolContext.latestReservation.bookingReference} is ready. You can use the card below to review or continue to payment.`
-      : 'How else may I assist you with your stay at De Palms Hotel?';
+    finalReply = 'I’m here to help with your stay at De Palms Hotel. Could you let me know your preferred dates or room category?';
   }
 
   return {
     reply: finalReply,
     cards: collectedCards,
-    reservation: toolContext.latestReservation,
+    reservation: context.latestReservation,
+    lastPayRef: context.lastPayRef,
     modelUsed,
   };
 }

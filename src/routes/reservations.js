@@ -1,27 +1,32 @@
 import {
-  calculateQuote,
-  cancelReservation,
-  createPendingReservation,
-  getReservationByReference,
-} from '../services/reservations.js';
-import { createOrReusePaymentLink } from '../services/payments.js';
-import { extractSessionToken, getSessionByToken } from '../services/sessions.js';
+  buildHosilaQuote,
+  cancelHosilaReservation,
+  createHosilaReservation,
+  initiateHosilaPayment,
+  listHosilaGateways,
+  lookupHosilaReservation,
+  modifyHosilaReservation,
+} from '../services/hosila.js';
 import { errorJson, json, readJsonBody } from '../utils/http.js';
 
-export async function handleReservationsRoute(request, env, pathname) {
-  if (!env.DB) {
-    return errorJson('Database binding is not configured.', 503, 'DB_UNAVAILABLE');
-  }
+function getReturnUrl(request, env) {
+  const origin = new URL(request.url).origin;
+  const base = origin.startsWith('https://')
+    ? origin
+    : (env.APP_BASE_URL || 'https://depalmshotel.com').replace(/\/+$/, '');
+  return `${base}/payment-return.html`;
+}
 
+export async function handleReservationsRoute(request, env, pathname) {
   if (pathname === '/api/reservations/quote' && request.method === 'POST') {
     const body = await readJsonBody(request);
     if (!body) return errorJson('Invalid JSON payload.', 400);
 
     try {
-      const quote = await calculateQuote(env.DB, body.items, body.checkIn, body.checkOut);
+      const quote = await buildHosilaQuote(env, body.items, body.checkIn, body.checkOut);
       return json({ quote });
     } catch (err) {
-      return errorJson(err.message, 400, 'QUOTE_ERROR');
+      return errorJson(err.message, err.httpStatus || 400, 'QUOTE_ERROR');
     }
   }
 
@@ -29,90 +34,81 @@ export async function handleReservationsRoute(request, env, pathname) {
     const body = await readJsonBody(request);
     if (!body) return errorJson('Invalid JSON payload.', 400);
 
-    const token = extractSessionToken(request);
-    const session = token ? await getSessionByToken(env.DB, token, env) : null;
-
     try {
-      const reservation = await createPendingReservation(env.DB, env, {
-        guestName: body.guestName,
-        guestEmail: body.guestEmail,
-        guestPhone: body.guestPhone,
-        checkIn: body.checkIn,
-        checkOut: body.checkOut,
-        numGuests: body.numGuests,
-        specialRequests: body.specialRequests,
-        items: body.items,
-        source: 'online',
-        sessionId: session?.id || null,
-      });
+      const reservation = await createHosilaReservation(env, body);
       let paymentLink = null;
       if (body.createPaymentLink) {
-        paymentLink = await createOrReusePaymentLink(
-          env.DB,
-          env,
-          reservation,
-          new URL(request.url).origin
-        );
+        let provider = body.provider || null;
+        if (!provider) {
+          const gw = await listHosilaGateways(env);
+          const def = gw.gateways.find((g) => g.is_default) || gw.gateways[0];
+          provider = def?.provider || null;
+        }
+        if (provider) {
+          paymentLink = await initiateHosilaPayment(env, reservation.bookingReference, {
+            provider,
+            returnUrl: getReturnUrl(request, env),
+          });
+          reservation.latestPayment = {
+            merchantTxnRef: paymentLink.merchantTxnRef,
+            checkoutUrl: paymentLink.checkoutUrl,
+            provider: paymentLink.provider,
+            providerLabel: paymentLink.providerLabel,
+          };
+        }
       }
-      const latestReservation = paymentLink
-        ? await getReservationByReference(env.DB, reservation.bookingReference)
-        : reservation;
-      return json({ reservation: latestReservation, paymentLink }, 201);
+      return json({ reservation, paymentLink }, 201);
     } catch (err) {
-      return errorJson(err.message, err.statusCode || 400, 'RESERVATION_ERROR');
+      return errorJson(err.message, err.httpStatus || 400, 'RESERVATION_ERROR');
     }
-  }
-
-  const getMatch = pathname.match(/^\/api\/reservations\/([A-Za-z0-9-]+)$/);
-  if (getMatch && request.method === 'GET') {
-    const token = extractSessionToken(request);
-    const session = token ? await getSessionByToken(env.DB, token, env) : null;
-    if (!session) {
-      return errorJson('Valid chat session required to view reservation details.', 401, 'SESSION_REQUIRED');
-    }
-
-    const reservation = await getReservationByReference(env.DB, getMatch[1]);
-    if (!reservation) return errorJson('Reservation not found.', 404, 'NOT_FOUND');
-
-    const isOwner =
-      reservation.sessionId === session.id ||
-      session.draft?.verifiedBookingRef === reservation.bookingReference;
-    if (!isOwner) {
-      return errorJson('Access denied for this reservation.', 403, 'FORBIDDEN');
-    }
-
-    return json({ reservation });
   }
 
   const cancelMatch = pathname.match(/^\/api\/reservations\/([A-Za-z0-9-]+)\/cancel$/);
   if (cancelMatch && request.method === 'POST') {
-    const token = extractSessionToken(request);
-    const session = token ? await getSessionByToken(env.DB, token, env) : null;
-    if (!session) {
-      return errorJson('Valid chat session required to cancel reservation.', 401, 'SESSION_REQUIRED');
-    }
-
-    const existing = await getReservationByReference(env.DB, cancelMatch[1]);
-    if (!existing) return errorJson('Reservation not found.', 404, 'NOT_FOUND');
-    const isOwner =
-      existing.sessionId === session.id ||
-      session.draft?.verifiedBookingRef === existing.bookingReference;
-    if (!isOwner) {
-      return errorJson('Access denied for this reservation.', 403, 'FORBIDDEN');
-    }
-    if (existing.status !== 'pending_payment') {
-      return errorJson('Confirmed or modified bookings must be cancelled through Front Desk (+234 915 311 1592).', 403, 'FORBIDDEN');
-    }
+    const body = await readJsonBody(request);
+    if (!body) return errorJson('Invalid JSON payload.', 400);
 
     try {
-      const updated = await cancelReservation(env.DB, cancelMatch[1], {
-        type: 'system',
-        id: session.id,
-        reason: 'Guest cancelled pending reservation',
+      const result = await cancelHosilaReservation(env, cancelMatch[1], {
+        email: body.email,
+        phone: body.phone,
+        verification: body.verification,
+        reason: body.reason,
       });
-      return json({ reservation: updated });
+      return json(result);
     } catch (err) {
-      return errorJson(err.message, 400, 'CANCEL_ERROR');
+      return errorJson(err.message, err.httpStatus || 400, 'CANCEL_ERROR');
+    }
+  }
+
+  const singleMatch = pathname.match(/^\/api\/reservations\/([A-Za-z0-9-]+)$/);
+  if (singleMatch && request.method === 'GET') {
+    const url = new URL(request.url);
+    const email = url.searchParams.get('email') || '';
+    const phone = url.searchParams.get('phone') || '';
+    const verification = url.searchParams.get('verification') || '';
+
+    try {
+      const reservation = await lookupHosilaReservation(env, singleMatch[1], {
+        email,
+        phone,
+        verification,
+      });
+      return json({ reservation });
+    } catch (err) {
+      return errorJson(err.message, err.httpStatus || 404, 'LOOKUP_ERROR');
+    }
+  }
+
+  if (singleMatch && request.method === 'PATCH') {
+    const body = await readJsonBody(request);
+    if (!body) return errorJson('Invalid JSON payload.', 400);
+
+    try {
+      const reservation = await modifyHosilaReservation(env, singleMatch[1], body);
+      return json({ reservation });
+    } catch (err) {
+      return errorJson(err.message, err.httpStatus || 400, 'MODIFY_ERROR');
     }
   }
 

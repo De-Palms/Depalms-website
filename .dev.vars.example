@@ -1,26 +1,5 @@
-# Cloudflare Workers local development secrets
-# Copy this file to .dev.vars and fill in your actual credentials.
-# For production, configure secrets with: npx wrangler secret put <KEY>
-
-# ── Gemini AI ────────────────────────────────────────────────
-GEMINI_API_KEY="AIzaSy-YourGeminiApiKeyHere"
-GEMINI_MODEL="gemini-3.1-flash-lite"
-
-# ── GlobalPay Nigeria ────────────────────────────────────────
-# Set GLOBALPAY_MODE="live" in production once live keys are configured
-GLOBALPAY_MODE="mock"
-GLOBALPAY_API_KEY="YourGlobalPay16CharPublicApiKey"
-GLOBALPAY_SECRET_KEY="YourGlobalPaySecretKey"
-
-# ── Email Delivery (Resend) ──────────────────────────────────
-RESEND_API_KEY="re_YourResendApiKeyHere"
-RESEND_FROM_EMAIL="De Palms Hotel <bookings@depalmshotel.com>"
-RECEPTION_EMAIL="depalmshotelphc@gmail.com"
-
-# ── Security & Sessions ──────────────────────────────────────
-SESSION_SECRET="replace-with-long-random-32plus-char-secret"
-
-# ── Web Push (VAPID) ─────────────────────────────────────────
-VAPID_PUBLIC_KEY=""
-VAPID_PRIVATE_KEY=""
-VAPID_SUBJECT="mailto:depalmshotelphc@gmail.com"
+# Local Cloudflare Pages Functions secrets (.dev.vars — never commit real keys)
+HOSILA_API_BASE=https://api.depalmshotel.com
+HOSILA_API_KEY=pk_live_your_hosila_publishable_key
+GEMINI_API_KEY=your_gemini_api_key
+APP_BASE_URL=https://depalmshotel.com

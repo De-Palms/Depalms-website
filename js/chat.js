@@ -1,10 +1,10 @@
 /**
  * ══════════════════════════════════════════════════════════════
- * DE PALMS HOTEL — AI CONCIERGE CHAT WIDGET (D1-BACKED)
+ * DE PALMS HOTEL — AI CONCIERGE CHAT WIDGET (HOSILA OMS BACKED)
  * ──────────────────────────────────────────────────────────────
- * • Authoritative server-side persistence via D1 (/api/chat/*)
- * • localStorage used strictly as a fast render cache
- * • Structured quote, reservation & verified GlobalPay payment cards
+ * • Stateless Cloudflare Pages Functions + Hosila OMS v1.1 API
+ * • Browser localStorage stores chat history & active booking ref
+ * • Structured quote, reservation & Hosila-managed payment cards
  * • Non-AI guided booking fallback when Gemini is unavailable
  * ══════════════════════════════════════════════════════════════
  */
@@ -12,13 +12,12 @@
   'use strict';
 
   const CHAT_ENDPOINT = '/api/chat/message';
-  const SESSION_ENDPOINT = '/api/chat/session';
-  const MESSAGES_ENDPOINT = '/api/chat/messages';
+  const HEALTH_ENDPOINT = '/api/health';
   const ROOMS_PRICES_ENDPOINT = '/api/rooms/prices';
-  const AVAILABILITY_ENDPOINT = '/api/rooms/availability';
   const QUOTE_ENDPOINT = '/api/reservations/quote';
   const RESERVATIONS_ENDPOINT = '/api/reservations';
-  const CACHE_KEY = 'dp_chat_cache_v4';
+  const PAYMENTS_ENDPOINT = '/api/payments';
+  const CACHE_KEY = 'dp_chat_hosila_v1';
 
   const WELCOME_TEXT =
     'Hey there! Welcome to De Palms Hotel Port Harcourt 👋\n\nI’m here if you’d like to chat about our rooms, dining, or anything about your stay—and whenever you’re ready, I can check live availability and help you book right here.';
@@ -26,8 +25,8 @@
   /* ─── State ─────────────────────────────────────────────── */
 
   let chatHistory = [];
-  let currentSession = null;
   let activeReservation = null;
+  let lastPayRef = null;
   let cachedRooms = [];
   let isWaiting = false;
   let isOpen = false;
@@ -75,14 +74,14 @@
     return `₦${Math.round(n).toLocaleString('en-NG')}`;
   }
 
-  /* ─── Local Render Cache (Not Source of Truth) ──────────── */
+  /* ─── Browser State Persistence ─────────────────────────── */
 
   function loadRenderCache() {
     try {
       const raw = localStorage.getItem(CACHE_KEY);
       if (!raw) return null;
       const data = JSON.parse(raw);
-      return Array.isArray(data?.history) ? data.history : null;
+      return data && typeof data === 'object' ? data : null;
     } catch {
       return null;
     }
@@ -92,6 +91,8 @@
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify({
         history: chatHistory.slice(-40),
+        activeReservation,
+        lastPayRef,
         cachedAt: Date.now(),
       }));
     } catch { /* ignore quota errors */ }
@@ -183,7 +184,7 @@
           </div>
           <div class="dp-input-micro">
             <span>PRESS [ENTER] TO SEND</span>
-            <span>D1 PERSISTED CONCIERGE</span>
+            <span>LIVE HOSILA CONCIERGE</span>
           </div>
         </form>
       </div>
@@ -302,12 +303,16 @@
       .join('');
 
     const checkoutUrl = paymentLink?.checkoutUrl || res.latestPayment?.checkoutUrl || '';
+    const providerLabel = String(paymentLink?.providerLabel || res.latestPayment?.providerLabel || 'ONLINE').toUpperCase();
     const hasPartialPaid = Number(res.amountPaid || 0) > 0 && Number(res.balanceRemaining || 0) > 0;
-    const canPay = Boolean(checkoutUrl) && (res.status === 'pending_payment' || Number(res.balanceRemaining || 0) > 0);
+    const canPay =
+      Boolean(checkoutUrl) &&
+      res.status !== 'cancelled' &&
+      (res.status === 'pending_payment' || Number(res.balanceRemaining || 0) > 0);
 
     const payLabel = hasPartialPaid
       ? `PAY REMAINING BALANCE (${esc(res.formattedBalanceRemaining)}) →`
-      : 'PROCEED TO GLOBALPAY PAYMENT →';
+      : `PROCEED TO ${esc(providerLabel)} PAYMENT →`;
 
     const payAction = canPay
       ? `<a class="dp-pay-btn" href="${esc(checkoutUrl)}" target="_blank" rel="noopener noreferrer">${payLabel}</a>`
@@ -359,7 +364,7 @@
           ${payAction}
           <button type="button" class="dp-status-btn" data-refresh-status="${esc(res.bookingReference)}">CHECK PAYMENT STATUS ↻</button>
         </div>
-        ${res.status === 'pending_payment' ? '<div class="dp-struct-note">Room inventory is held for 30 minutes while awaiting payment verification.</div>' : ''}
+        ${res.status === 'pending_payment' ? '<div class="dp-struct-note">Room availability is confirmed live with De Palms Front Desk once payment completes.</div>' : ''}
       </div>
     `;
   }
@@ -428,7 +433,7 @@
     const buildRoomRowHtml = (removable = false) => `
       <div class="dp-fallback-room-row">
         <select class="dp-fallback-input" name="categorySlug" required>${roomOptions}</select>
-        <input class="dp-fallback-input" type="number" name="quantity" min="1" max="10" value="1" required aria-label="Room count" />
+        <input class="dp-fallback-input" type="number" name="quantity" min="1" max="5" value="1" required aria-label="Room count" />
         ${removable ? '<button type="button" class="dp-status-btn" data-remove-room-row aria-label="Remove room">×</button>' : '<span></span>'}
       </div>
     `;
@@ -556,6 +561,10 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to create reservation.');
         activeReservation = data.reservation;
+        if (data.paymentLink?.merchantTxnRef) {
+          lastPayRef = data.paymentLink.merchantTxnRef;
+        }
+        saveRenderCache();
         const cardHtml = renderReservationCard(data.reservation, data.paymentLink);
         appendMessage('assistant', `Reservation ${data.reservation.bookingReference} created. Use the button below to complete payment:`, cardHtml);
       } catch (err) {
@@ -614,9 +623,9 @@
           anchors.push('<a class="dp-inline-link" href="/restaurant.html">Restaurant &amp; Menu</a>');
           return `${pre}\u0000DPLINK_${idx}\u0000`;
         });
-        html = html.replace(/\[\*\*(DP-\d+)\*\*\]/g, '<span class="dp-tag-ref">$1</span>');
-        html = html.replace(/\*\*(DP-\d+)\*\*/g, '<span class="dp-tag-ref">$1</span>');
-        html = html.replace(/\b(DP-\d{5,})\b/g, '<span class="dp-tag-ref">$1</span>');
+        html = html.replace(/\[\*\*((?:WEB|DP)-[A-Z0-9-]+)\*\*\]/g, '<span class="dp-tag-ref">$1</span>');
+        html = html.replace(/\*\*((?:WEB|DP)-[A-Z0-9-]+)\*\*/g, '<span class="dp-tag-ref">$1</span>');
+        html = html.replace(/\b((?:WEB-\d{6}-\d{3,}|DP-\d{5,}))\b/g, '<span class="dp-tag-ref">$1</span>');
         html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
         html = html.replace(/\n/g, '<br>');
         html = html.replace(/\u0000DPLINK_(\d+)\u0000/g, (m, i) => anchors[Number(i)] || '');
@@ -701,84 +710,23 @@
     typingEl = null;
   }
 
-  /* ─── D1 Session Init & Recovery ────────────────────────── */
-
-  async function ensureServerSession() {
-    try {
-      const res = await fetch(SESSION_ENDPOINT, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        currentSession = data.session || null;
-        activeReservation = data.reservation || null;
-        return true;
-      }
-
-      if (res.status === 401) {
-        const createRes = await fetch(SESSION_ENDPOINT, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { Accept: 'application/json' },
-        });
-        if (createRes.ok) {
-          const created = await createRes.json();
-          currentSession = created.session || null;
-          activeReservation = null;
-          return true;
-        }
-      }
-    } catch (err) {
-      console.warn('[Session Sync]', err.message);
-    }
-    return false;
-  }
+  /* ─── Conversation Init & Hosila Heartbeat ──────────────── */
 
   async function initConversation() {
-    // 1. Fast render from local cache while D1 syncs
     const cached = loadRenderCache();
-    if (cached && cached.length > 0) {
-      chatHistory = cached;
+    if (cached && Array.isArray(cached.history) && cached.history.length > 0) {
+      chatHistory = cached.history;
+      activeReservation = cached.activeReservation || null;
+      lastPayRef = cached.lastPayRef || null;
     } else {
       chatHistory = [];
+      activeReservation = null;
+      lastPayRef = null;
     }
     renderFullHistory();
 
-    // 2. Sync authoritative session & messages from D1
-    const ok = await ensureServerSession();
-    if (!ok) return;
-
-    try {
-      const msgRes = await fetch(MESSAGES_ENDPOINT, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      if (msgRes.ok) {
-        const payload = await msgRes.json();
-        const serverMsgs = (payload.messages || []).map((m) => ({
-          role: m.sender === 'guest' ? 'user' : 'assistant',
-          content: m.content,
-          cards: m.metadata?.cards || [],
-          time: timeStr(m.createdAt),
-        }));
-
-        if (serverMsgs.length > 0) {
-          chatHistory = serverMsgs;
-          saveRenderCache();
-          renderFullHistory();
-        } else if (activeReservation) {
-          // Session has a reservation even if messages list was trimmed
-          const cardHtml = renderReservationCard(activeReservation, null);
-          appendMessage('assistant', `Welcome back! Here is your active reservation ${activeReservation.bookingReference}:`, cardHtml);
-        }
-      }
-    } catch (err) {
-      console.warn('[Messages Sync]', err.message);
-    }
+    // Lightweight ping to keep Hosila Config's "Connected" status active
+    fetch(HEALTH_ENDPOINT, { headers: { Accept: 'application/json' } }).catch(() => {});
   }
 
   /* ─── Send Message ──────────────────────────────────────── */
@@ -791,6 +739,11 @@
     $chatInput.disabled = true;
     $sendBtn.disabled = true;
     isWaiting = true;
+
+    const priorHistory = chatHistory.slice(-14).map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.content,
+    }));
 
     const userTime = timeStr();
     appendMessage('user', text, '', userTime);
@@ -807,7 +760,12 @@
           'Content-Type': 'application/json',
           Accept: 'text/event-stream, application/json',
         },
-        body: JSON.stringify({ message: text, stream: true }),
+        body: JSON.stringify({
+          message: text,
+          history: priorHistory,
+          context: { activeReservation, lastPayRef },
+          stream: true,
+        }),
       });
 
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
@@ -879,8 +837,8 @@
         data = { reply: streamedText || 'Thank you. Our front desk remains at your complete disposal.', cards: [] };
       }
 
-      if (data.session) currentSession = data.session;
       if (data.reservation) activeReservation = data.reservation;
+      if (data.lastPayRef) lastPayRef = data.lastPayRef;
 
       const cardsHtml = renderCardsHtml(data.cards);
       const reply = data.reply || streamedText || 'Thank you. Our front desk remains at your complete disposal.';
@@ -909,14 +867,14 @@
 
       if (data.aiUnavailable) {
         const rooms = Array.isArray(data.rooms) && data.rooms.length ? data.rooms : await ensureRoomsLoaded();
-        renderGuidedFallbackCard(rooms, activeReservation, currentSession?.draft);
+        renderGuidedFallbackCard(rooms, activeReservation, null);
       }
     } catch (err) {
       hideTyping();
       console.error('[De Palms Chat Error]', err);
       const rooms = await ensureRoomsLoaded();
       appendMessage('assistant', '', buildErrorCard());
-      renderGuidedFallbackCard(rooms, activeReservation, currentSession?.draft);
+      renderGuidedFallbackCard(rooms, activeReservation, null);
     } finally {
       isWaiting = false;
       $chatInput.disabled = false;
@@ -933,16 +891,47 @@
     btnEl.disabled = true;
     btnEl.textContent = 'CHECKING...';
     try {
-      const res = await fetch(`${RESERVATIONS_ENDPOINT}/${encodeURIComponent(bookingRef)}`, {
-        credentials: 'same-origin',
-        headers: { Accept: 'application/json' },
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not retrieve status.');
-      activeReservation = data.reservation;
-      const cardEl = btnEl.closest('[data-res-card]');
-      if (cardEl) {
-        cardEl.outerHTML = renderReservationCard(data.reservation, null);
+      let updatedRes = null;
+      const contact = activeReservation?.guestEmail || activeReservation?.guestPhone || '';
+      if (contact) {
+        const qs = contact.includes('@')
+          ? `email=${encodeURIComponent(contact)}`
+          : `phone=${encodeURIComponent(contact)}`;
+        const res = await fetch(`${RESERVATIONS_ENDPOINT}/${encodeURIComponent(bookingRef)}?${qs}`, {
+          headers: { Accept: 'application/json' },
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not retrieve status.');
+        updatedRes = data.reservation;
+      } else if (lastPayRef) {
+        const res = await fetch(`${PAYMENTS_ENDPOINT}/${encodeURIComponent(lastPayRef)}/status`, {
+          headers: { Accept: 'application/json' },
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not retrieve payment status.');
+        updatedRes = {
+          ...(activeReservation || {}),
+          bookingReference: data.reservation?.bookingReference || bookingRef,
+          status: data.reservation?.status || activeReservation?.status || 'pending_payment',
+          paymentStatus: data.status || 'pending',
+          totalAmount: data.reservation?.totalAmount ?? activeReservation?.totalAmount ?? 0,
+          formattedTotalAmount: data.reservation?.formattedTotalAmount || activeReservation?.formattedTotalAmount || '₦0',
+          amountPaid: data.reservation?.amountPaid ?? activeReservation?.amountPaid ?? 0,
+          formattedAmountPaid: data.reservation?.formattedAmountPaid || activeReservation?.formattedAmountPaid || '₦0',
+          balanceRemaining: data.reservation?.balanceRemaining ?? activeReservation?.balanceRemaining ?? 0,
+          formattedBalanceRemaining: data.reservation?.formattedBalanceRemaining || activeReservation?.formattedBalanceRemaining || '₦0',
+        };
+      } else {
+        throw new Error('Ask me in chat with your email or phone to refresh your booking status.');
+      }
+
+      if (updatedRes) {
+        activeReservation = updatedRes;
+        saveRenderCache();
+        const cardEl = btnEl.closest('[data-res-card]');
+        if (cardEl) {
+          cardEl.outerHTML = renderReservationCard(updatedRes, null);
+        }
       }
     } catch (err) {
       btnEl.textContent = orig;
@@ -980,22 +969,14 @@
       });
     }
 
-    $restart.addEventListener('click', async () => {
+    $restart.addEventListener('click', () => {
       if (!confirm('Start a fresh conversation with De Palms front desk?')) return;
       try {
         localStorage.removeItem(CACHE_KEY);
-        const res = await fetch(SESSION_ENDPOINT, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { Accept: 'application/json' },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          currentSession = data.session || null;
-          activeReservation = null;
-        }
       } catch { /* ignore */ }
       chatHistory = [];
+      activeReservation = null;
+      lastPayRef = null;
       renderFullHistory();
     });
 
